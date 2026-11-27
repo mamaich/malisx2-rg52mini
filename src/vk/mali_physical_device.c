@@ -97,6 +97,12 @@ driver_info_for_arch(uint32_t arch)
 }
 
 static inline uint32_t
+api_version_for_arch(uint32_t arch)
+{
+   return arch == 7 ? MALI_API_VERSION_1_1 : MALI_API_VERSION_1_3;
+}
+
+static inline uint32_t
 driver_version_for_arch(uint32_t arch)
 {
    return arch == 7    ? MALI_V7_DRIVER_VERSION
@@ -427,6 +433,10 @@ static const struct vk_device_extension_table mali_device_extensions = {
    .KHR_external_semaphore_fd = true,
    /* ARMSX2 logs the fault records after VK_ERROR_DEVICE_LOST. */
    .EXT_device_fault = true,
+   /* VkFormatProperties3 and the DRM format modifier list's second form,
+    * on every arch: the 32-bit features widened, with the storage
+    * without-format and depth comparison bits (mali_formats.c). */
+   .KHR_format_feature_flags2 = true,
    /* ARMSX2's "Spin GPU During Readbacks" turns GPU timestamps into CPU
     * time with these; Arm's WSI layer on Linux calibrates present timing
     * with them. Both names: ARMSX2 releases before the KHR name was
@@ -494,6 +504,12 @@ static const struct vk_device_extension_table mali_device_extensions = {
    .KHR_line_rasterization = true,
    .EXT_line_rasterization = true,
 
+   /* Load and store op NONE, on every arch: the same as DONT_CARE, no
+    * preload, no clear and no writeback (mali_fb.c att_load, att_store).
+    * Both names, as with line rasterization. */
+   .KHR_load_store_op_none = true,
+   .EXT_load_store_op_none = true,
+
    /* VMA (ARMSX2's allocator) only asks for a memory budget when this is
     * listed. */
    .EXT_memory_budget = true,
@@ -535,10 +551,8 @@ static const struct vk_device_extension_table mali_device_extensions = {
    .KHR_depth_stencil_resolve = true,
    .KHR_create_renderpass2 = true,
 
-   /* What Vulkan 1.3 made core, on every arch. The device stays 1.1: 1.2
-    * and 1.3 also require host query reset, buffer device address,
-    * maintenance4, inline uniform blocks and subgroup size control, which
-    * no arch has.
+   /* What Vulkan 1.3 made core, on every arch (api_version_for_arch says
+    * which arches report 1.3):
     *
     *  - synchronization2: the driver's barrier, submit and timestamp
     *    commands are the 2 forms (the 1.0 forms are the runtime's wrappers
@@ -548,7 +562,7 @@ static const struct vk_device_extension_table mali_device_extensions = {
     *    runtime keeps the state, and a pipeline that leaves any of it
     *    dynamic has its hardware words packed again at the draw from the
     *    command buffer's state (mali_cmd_state.h mali_gfx_update_dirty).
-    *    Rasterizer discard drops the draw. No logic op and no patch control
+    *    Rasterizer discard drops the draw. No dynamic logic op and no patch control
     *    points (no logicOp, no tessellation);
     *  - demote to helper invocation: every back end's discard is a demote;
     *  - private data: the runtime's, on every object. */
@@ -558,6 +572,14 @@ static const struct vk_device_extension_table mali_device_extensions = {
    .EXT_vertex_input_dynamic_state = true,
    .EXT_shader_demote_to_helper_invocation = true,
    .EXT_private_data = true,
+
+   /* Host query reset (Vulkan 1.2 core), on every arch: vkResetQueryPool
+    * zeroes a query's counters and availability word through the pool's
+    * uncached host mapping, and the GPU caches are cleaned and invalidated
+    * at the start of every submit (command-stream frontend) or atom (job
+    * manager), so the next command that uses the queries sees the zeros
+    * (mali_query.c). hakuX uses it for its occlusion queries. */
+   .EXT_host_query_reset = true,
 
    /* Reads of the bound colour and depth/stencil attachments inside a
     * dynamic rendering pass, and the maps that decide which output location
@@ -572,6 +594,48 @@ static const struct vk_device_extension_table mali_device_extensions = {
     * lower_sysvals); and a by-region barrier inside a pass is a draw with a
     * primitive barrier (cmd_fb_barrier). */
    .KHR_dynamic_rendering_local_read = true,
+
+   /* Instance divisors of any value up to maxVertexAttribDivisor: the
+    * power-of-two and non-power-of-two attribute encodings (v7:
+    * mali_jm_cmd_draw_v7.c; v9 and later: mali_cmd_state.h). One gap on
+    * v7: an indirect draw with a divisor that is not a power of two is
+    * dropped with a warning: the patch job writes the instance spacing as a
+    * shift, which only combines with a power-of-two divisor
+    * (emit_attrib_buf_indirect). */
+   .EXT_vertex_attribute_divisor = true,
+
+   /* Maintenance 4, on every arch: memory requirements before the object
+    * exists (mali_buffer.c, mali_image.c: the image is laid out on the
+    * stack by the code vkCreateImage runs, with no kernel call), and
+    * maxBufferSize. Pipelines hold a reference to their layout and read it
+    * only while they are created, and binding descriptor sets reads the
+    * layout only while the command is recorded, so a layout may be destroyed
+    * right after it is used. The fragment shader reads its inputs at the
+    * offsets and component counts of the stage before it, so an output
+    * vector wider than the input that reads it gives the input its first
+    * components. LocalSizeId is resolved by the SPIR-V parser, and compute
+    * dispatches take the workgroup size from the shader after that. */
+   .KHR_maintenance4 = true,
+
+   /* Pipeline creation, on every arch (mali_pipeline.c): both creators fill
+    * VkPipelineCreationFeedbackCreateInfo (write_feedback), return
+    * VK_PIPELINE_COMPILE_REQUIRED for FAIL_ON_PIPELINE_COMPILE_REQUIRED
+    * when a shader is not in the cache, before compiling it, and stop at the
+    * first failure for EARLY_RETURN_ON_FAILURE. The runtime's cache takes
+    * EXTERNALLY_SYNCHRONIZED (no lock). */
+   .EXT_pipeline_creation_feedback = true,
+   .EXT_pipeline_creation_cache_control = true,
+
+   /* Vulkan 1.3 extensions that need nothing more, on every arch: every
+    * back half implements the second copy, blit and buffer/image copy
+    * commands (the runtime implements the first ones on them); the runtime
+    * lists no tools; the SPIR-V parser skips the non-semantic
+    * instructions; and the texel buffer offset alignments restate
+    * minTexelBufferOffsetAlignment, with no single-texel relaxation. */
+   .KHR_copy_commands2 = true,
+   .EXT_tooling_info = true,
+   .KHR_shader_non_semantic_info = true,
+   .EXT_texel_buffer_alignment = true,
 };
 
 /*
@@ -663,6 +727,25 @@ float_controls_for_arch(uint32_t arch)
    return arch == 7;
 }
 
+/*
+ * The features and extensions added on the command-stream back half for
+ * Eden (geometry and tessellation shaders, polygon modes, cull distances,
+ * multiple viewports, logic ops, wide lines, draw parameters, variable
+ * pointers, float controls): on v10, v11 and v12, and cull distances on v9
+ * too (get_features). The descriptors they write (primitive, viewport,
+ * scissor, blend, RUN_IDVS and RUN_COMPUTE) are the same on v10 as on v11
+ * (genxml v10.xml, v11.xml). Where v10's stream lacks an instruction the
+ * back half uses (NEXT_SB_ENTRY and the indirect waits, the shared
+ * scoreboard entries, 32-bit logic ops, the TILER_FLAGS2 staging
+ * register), it has a v10 form of its own. Checked on a Mali-G710 (v10, Pixel 7), G715 (v11, Pixel 8
+ * and 9) and G720 (v12).
+ */
+static bool
+csf_ext_for_arch(uint32_t arch)
+{
+   return arch == 10 || arch == 11 || arch == 12;
+}
+
 /* maxDrawIndirectCount. v10, v11, v12: the stream compares the count as a signed
  * word. v7, v9: the smallest limit Vulkan allows with multiDrawIndirect,
  * which bounds what one call records. */
@@ -718,8 +801,9 @@ arm_wsi_layer_loaded(void)
 /*
  * Sampler features the hardware's Sampler descriptor already has: custom
  * border colours (Mesa's runtime gives the colour, mali_sampler.c packs it as
- * it packs the standard ones), a seamless-cube bit to clear, and the
- * mirrored-clamp-to-edge wrap mode. Checked with the CTS on the G31 and G52.
+ * it packs the standard ones) and a seamless-cube bit to clear (the
+ * mirrored-clamp-to-edge wrap mode: mirror_clamp_for_arch). Checked with the
+ * CTS on the G31 and G52.
  * customBorderColorWithoutFormat holds because v7_afbc_format (mali_image.c)
  * makes only R8, RG8 and RGBA8 AFBC: a BGR-order AFBC image on v7 would need
  * the border colour's red and blue swapped per format, as panvk does
@@ -729,6 +813,117 @@ static bool
 sampler_features_for_arch(uint32_t arch)
 {
    return arch == 7;
+}
+
+/*
+ * Inline uniform blocks (VK_EXT_inline_uniform_block), on v9 and later. A
+ * block takes a header slot, a Buffer descriptor that points at the bytes,
+ * and the bytes in the slots after it (mali_descriptor_set_layout.h
+ * mali_iub_desc_count); writes, copies and templates copy bytes at the
+ * byte offset dstArrayElement (mali_descriptor_set.c). The shader reads the
+ * block as a uniform buffer through the header, which the set's resource
+ * table entry gives it in place (mali_nir_lower_descriptors.c), so update
+ * after bind holds as for the other descriptors. v7 has the same set code,
+ * but there a block also takes an entry of the stage's uniform buffer
+ * table, whose 223 entries the uniform buffer limits already claim in full.
+ */
+static bool
+iub_for_arch(uint32_t arch)
+{
+   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
+}
+
+/*
+ * Subgroup size control (VK_EXT_subgroup_size_control), on v9 and later:
+ * warps are 16 lanes, the one subgroup size there is, so a required size
+ * can only be 16 and asks nothing of the compiler. A compute shader that
+ * uses subgroups never has its workgroups merged into one warp
+ * (valhall_can_merge_workgroups, mali_shader.c), so each workgroup starts a
+ * warp and one whose width is a multiple of 16 fills every warp it runs
+ * on (computeFullSubgroups). Required sizes are offered for compute
+ * shaders, as panvk does. v7 is left out: Mesa's Bifrost compiler takes 4
+ * lanes as the subgroup size below arch 7.2 (the G31 and G51), where the
+ * driver reports 8.
+ */
+static bool
+subgroup_size_control_for_arch(uint32_t arch)
+{
+   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
+}
+
+/*
+ * The shader features Vulkan 1.3 requires, on v9 and later, where the
+ * device reports 1.3. kraid compiles every one of these arches, and the
+ * lowering below is the same for all of them (pan_nir_lower_image takes the
+ * same path from arch 9 on, and v9's ISA has the 4x8 dot products). v7,
+ * whose shaders go through Mesa's Bifrost compiler, reports them once a
+ * device run there has checked them.
+ *
+ *  - Terminate invocation: Mesa's Bifrost preprocessing lowers terminate to
+ *    demote in fragment shaders, as for panvk.
+ *  - Zero-initialized workgroup memory: nir_zero_initialize_shared_memory
+ *    (mali_shader.c lower_nir) once shared memory is laid out; both back
+ *    halves size the workgroup memory from the shader (mali_compute_tsd).
+ *  - Image robustness: image loads and stores go through
+ *    pan_nir_lower_image's bounds-checked coordinates (LD_TEX and LEA_TEX
+ *    check each one) against the size in the view's texture descriptor, as
+ *    panvk's do; panvk reports it on the same hardware.
+ *  - Integer dot products: kraid has the 4x8 forms and their saturating
+ *    variants as instructions; nir_opt_algebraic lowers the others to
+ *    arithmetic. None is reported as accelerated.
+ *  - The Vulkan memory model at device scope: the SPIR-V parser gives every
+ *    barrier and atomic its scope and semantics, which kraid takes; no
+ *    availability and visibility chains.
+ */
+static bool
+vk13_shader_features_for_arch(uint32_t arch)
+{
+   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
+}
+
+/*
+ * VK_EXT_robustness2 and VK_KHR_robustness2 with nullDescriptor only;
+ * robustBufferAccess2 and robustImageAccess2 are not offered. ARMSX2's
+ * frame generation needs nullDescriptor, and ARMSX2 enables it whenever it
+ * is offered, so it is on for all of its rendering. A null descriptor is
+ * therefore carried by what its slot holds (mali_descriptor_set.c), and a
+ * shader compiles to the same code with the feature on or off:
+ *
+ *  - a null image view (sampled, storage, input attachment, the image half
+ *    of a combined image/sampler) is a Null descriptor. Loads through it
+ *    read zero and stores are dropped by the hardware; the size, level and
+ *    sample count queries test word 0 for it (Mesa's
+ *    pan_nir_load_va_tex_size and the two after it), in every shader;
+ *  - a null uniform or storage buffer is a Buffer of size 0 at
+ *    MALI_NULL_BUFFER_ADDR, as a null dynamic buffer already is. Loads are
+ *    out of bounds and read zero, the size query reads 0, and stores and
+ *    atomics, which are global accesses at the address plus the offset,
+ *    land in the memory sink;
+ *  - a null texel buffer view is the same Buffer with a stride of 1 and a
+ *    zero conversion word: the size query divides the size by the stride,
+ *    and the shader reads a zero conversion word as constant zero;
+ *  - a null vertex buffer is a Null descriptor in the vertex stage's
+ *    driver table (mali_gfx_pack_vs_drv).
+ *
+ * Not on v7: Bifrost has no Null descriptor and its size queries read the
+ * descriptor's fields with nothing to test, and frame generation also
+ * needs the Vulkan memory model, which v7 does not offer.
+ */
+static bool
+null_descriptor_for_arch(uint32_t arch)
+{
+   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
+}
+
+/*
+ * VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: the Sampler's Mirrored Clamp
+ * to Edge wrap mode (mali_sampler.c wrap_mode), the same value on every arch
+ * (genxml v7.xml to v12.xml). Checked with the CTS on the G31 and G52 (v7).
+ */
+static bool
+mirror_clamp_for_arch(uint32_t arch)
+{
+   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 static struct vk_device_extension_table
@@ -745,10 +940,9 @@ device_extensions_for_arch(uint32_t arch)
 
    ext.KHR_buffer_device_address = bda_for_arch(arch);
    ext.KHR_uniform_buffer_standard_layout = ubo_std_layout_for_arch(arch);
-   ext.KHR_shader_float_controls = float_controls_for_arch(arch);
    ext.EXT_custom_border_color = sampler_features_for_arch(arch);
    ext.EXT_non_seamless_cube_map = sampler_features_for_arch(arch);
-   ext.KHR_sampler_mirror_clamp_to_edge = sampler_features_for_arch(arch);
+   ext.KHR_sampler_mirror_clamp_to_edge = mirror_clamp_for_arch(arch);
    /* v7: DrawIndex is a system value the draw sets (draw_id); 8-bit indices
     * and list restart are the index scan's and the tiler's. */
    ext.KHR_shader_draw_parameters = arch == 7;
@@ -759,6 +953,26 @@ device_extensions_for_arch(uint32_t arch)
    /* For Arm's older WSI layer only (arm_wsi_layer_loaded). */
    ext.KHR_sampler_ycbcr_conversion = arm_wsi_layer_loaded();
 #endif
+
+   /* Float controls: v7 as float_controls_for_arch says; on the
+    * command-stream frontend the SPD's flush-to-zero mode and kraid's
+    * rounding modes follow the shader's execution modes (panvk v9+). */
+   ext.KHR_shader_float_controls =
+      float_controls_for_arch(arch) || csf_ext_for_arch(arch);
+   /* gl_Layer from the vertex shader is the tiler's layer index
+    * (mali_pipeline_state.c), gl_ViewportIndex a pass per viewport
+    * (multiViewport). */
+   ext.EXT_shader_viewport_index_layer = csf_ext_for_arch(arch);
+   ext.EXT_inline_uniform_block = iub_for_arch(arch);
+   ext.EXT_subgroup_size_control = subgroup_size_control_for_arch(arch);
+   ext.KHR_shader_terminate_invocation = vk13_shader_features_for_arch(arch);
+   ext.KHR_zero_initialize_workgroup_memory = vk13_shader_features_for_arch(arch);
+   ext.EXT_image_robustness = vk13_shader_features_for_arch(arch);
+   ext.KHR_shader_integer_dot_product = vk13_shader_features_for_arch(arch);
+   ext.KHR_vulkan_memory_model = vk13_shader_features_for_arch(arch);
+   /* ARMSX2 asks for the EXT name; both share the feature structure. */
+   ext.EXT_robustness2 = null_descriptor_for_arch(arch);
+   ext.KHR_robustness2 = null_descriptor_for_arch(arch);
    return ext;
 }
 
@@ -809,8 +1023,8 @@ formats_complete(const struct mali_physical_device *pdev, VkFormat first, VkForm
    return true;
 }
 
-/* textureCompressionBC: v7 and v9 have every BCn format when the GPU has
- * all of BC1-7 (mali_format_table.c); v10 and v11 answer no for every BCn
+/* textureCompressionBC: v7, v9 and v10 have every BCn format when the GPU
+ * has all of BC1-7 (mali_format_table.c); v11 answers no for every BCn
  * format. */
 static bool
 bc_formats_complete(const struct mali_physical_device *pdev)
@@ -886,6 +1100,9 @@ get_descriptor_indexing_features(struct vk_features *f, uint32_t arch)
    f->descriptorBindingPartiallyBound = true;
    f->descriptorBindingVariableDescriptorCount = true;
    f->runtimeDescriptorArray = true;
+   /* Vulkan 1.2's name for having every feature above that it requires of
+    * VK_EXT_descriptor_indexing. */
+   f->descriptorIndexing = true;
 }
 
 /*
@@ -902,34 +1119,51 @@ get_features(struct vk_features *f, uint32_t arch)
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      .geometryShader = false,        /* blob: true; no GS in our compiler */
-      .tessellationShader = false,
+      /* libpoly's software geometry shaders (mali_shader.c), in a build
+       * with it (meson -Dpoly), on the command-stream frontend. */
+      .geometryShader = MALI_WITH_POLY && csf_ext_for_arch(arch),
+      /* libpoly's software tessellation (mali_shader.c), with geometry
+       * shaders' build and arch condition. */
+      .tessellationShader = MALI_WITH_POLY && csf_ext_for_arch(arch),
       .sampleRateShading = true,
       .dualSrcBlend = dual_src_blend_for_arch(arch),
-      /* Logic ops run in the blend shader (mali_blend.c). */
-      .logicOp = arch == 7,
+      /* Logic ops run in the blend shader (mali_blend.c): v7, and the
+       * command-stream frontend (nir_color_logicop, as on panvk). */
+      .logicOp = arch == 7 || csf_ext_for_arch(arch),
       .multiDrawIndirect = draw_indirect_for_arch(arch),
       .drawIndirectFirstInstance = draw_indirect_for_arch(arch),
       /* Vulkan 1.2's name for VK_KHR_draw_indirect_count. */
       .drawIndirectCount = draw_indirect_for_arch(arch),
       .depthClamp = true,
       .depthBiasClamp = true,
-      /* v7, v10, v11 and v12 (not v9): clip distances are varyings the fragment
-       * shader tests and discards on (mali_shader.c, "Clip distances").
-       * The test is per pixel, at the pixel centre, so under
-       * multisampling the clipped edge is not antialiased; and with a
-       * fragment shader that forces early fragment tests and also
-       * discards or writes memory, depth or stencil, clipped fragments
-       * still write depth and stencil. Cull distances are not
-       * supported. */
-      .shaderClipDistance = arch == 7 || mali_arch_is_csf(arch),
-      .fillModeNonSolid = false,
+      /* Every arch: clip distances are varyings the fragment shader tests
+       * and discards on (mali_shader.c, "Clip distances"). The test is per
+       * pixel, at the pixel centre, so under multisampling the clipped
+       * edge is not antialiased; and with a fragment shader that forces
+       * early fragment tests and also discards or writes memory, depth or
+       * stencil, clipped fragments still write depth and stencil. */
+      .shaderClipDistance = arch == 7 || arch == 9 || mali_arch_is_csf(arch),
+      /* Cull distances: a discard of every fragment of a primitive whose
+       * cull distance is negative at all its vertices (mali_shader.c,
+       * "Clip distances"), the same shader code on every arch. Offered on
+       * v9 and the command-stream frontend, not on v7. */
+      .shaderCullDistance = arch == 9 || csf_ext_for_arch(arch),
+      /* Polygon modes point and line: a point list of the vertices, a
+       * line list of the triangles' edges (mali_cmd_draw.c). Faces are
+       * not culled in either. Command-stream frontend, direct draws (an
+       * indirect one is drawn filled). */
+      .fillModeNonSolid = csf_ext_for_arch(arch),
       .depthBounds = false,
-      /* v7's primitive size is an fp32 (fixed_sized). */
-      .wideLines = arch == 7,
+      /* v7's primitive size is an fp32 (fixed_sized); on the command-stream
+       * frontend the line width reaches the tiler as PRIMITIVE_SIZE on every
+       * draw (mali_cmd_draw.h), with panvk's range. */
+      .wideLines = arch == 7 || csf_ext_for_arch(arch),
       .largePoints = true,
       .alphaToOne = false,
-      .multiViewport = false,
+      /* One pass per viewport for a pipeline that writes
+       * gl_ViewportIndex (mali_shader.c, "Viewport index"). Command-stream
+       * frontend. */
+      .multiViewport = csf_ext_for_arch(arch),
       /* These four follow the GPU (physical_device_create): the model's
        * anisotropy revision and the compressed formats it samples. */
       .samplerAnisotropy = true,
@@ -971,6 +1205,15 @@ get_features(struct vk_features *f, uint32_t arch)
 
       /* Vulkan 1.1: multiview is required of a 1.1 device. */
       .multiview = true,
+
+      /* Vulkan 1.1, on the command-stream frontend. BaseVertex and
+       * BaseInstance are system values on every arch (mali_shader.c); the
+       * draw ID is the register RUN_IDVS names, which an indirect draw's
+       * loop counts (mali_cmd_draw_indirect.c). Variable pointers: the
+       * buffer address formats are panvk's, which offers them. */
+      .shaderDrawParameters = csf_ext_for_arch(arch),
+      .variablePointers = csf_ext_for_arch(arch),
+      .variablePointersStorageBuffer = csf_ext_for_arch(arch),
 
       /* VK_EXT_rasterization_order_attachment_access, every arch: the
        * draw descriptor's Flags 0 word (mali_pipeline_state.c) carries
@@ -1026,6 +1269,10 @@ get_features(struct vk_features *f, uint32_t arch)
        * parts. */
       .synchronization2 = true,
       .privateData = true,
+
+      /* VK_EXT_host_query_reset (mali_query.c vkResetQueryPool). */
+      .hostQueryReset = true,
+
       .shaderDemoteToHelperInvocation = true,
       .extendedDynamicState = true,
       .extendedDynamicState2 = true,
@@ -1035,14 +1282,67 @@ get_features(struct vk_features *f, uint32_t arch)
 
       /* VK_KHR_dynamic_rendering_local_read (the table above). */
       .dynamicRenderingLocalRead = true,
+
+      /* VK_EXT_vertex_attribute_divisor. Divisor 0 reads the first element
+       * for every instance. */
+      .vertexAttributeInstanceRateDivisor = true,
+      .vertexAttributeInstanceRateZeroDivisor = true,
+
+      /* VK_KHR_maintenance4 (the extension table). */
+      .maintenance4 = true,
+
+      /* VK_EXT_pipeline_creation_cache_control (the extension table). */
+      .pipelineCreationCacheControl = true,
+
+      /* VK_EXT_texel_buffer_alignment (the extension table). */
+      .texelBufferAlignment = true,
+
+      /*
+       * Vulkan 1.2 features that hold on every arch. Framebuffers and render
+       * pass objects are the runtime's, which take imageless framebuffers
+       * (the views come at vkCmdBeginRenderPass2). Image layouts are not
+       * tracked beyond UNDEFINED and PREINITIALIZED, so depth and stencil
+       * may each have their own. The subgroup operations reported are the
+       * basic ones (elect and barriers), which take no operand of an
+       * extended type and have no broadcast, so the last two hold for
+       * every subgroup operation a shader can use.
+       */
+      .imagelessFramebuffer = true,
+      .separateDepthStencilLayouts = true,
+      .shaderSubgroupExtendedTypes = true,
+      .subgroupBroadcastDynamicId = true,
    };
 
    get_descriptor_indexing_features(f, arch);
+   if (iub_for_arch(arch)) {
+      f->inlineUniformBlock = true;
+      f->descriptorBindingInlineUniformBlockUpdateAfterBind = true;
+   }
+   if (subgroup_size_control_for_arch(arch)) {
+      f->subgroupSizeControl = true;
+      f->computeFullSubgroups = true;
+   }
+   if (vk13_shader_features_for_arch(arch)) {
+      f->shaderTerminateInvocation = true;
+      f->shaderZeroInitializeWorkgroupMemory = true;
+      f->robustImageAccess = true;
+      f->shaderIntegerDotProduct = true;
+      f->vulkanMemoryModel = true;
+      f->vulkanMemoryModelDeviceScope = true;
+   }
    if (sampler_features_for_arch(arch)) {
       f->customBorderColors = true;
       f->customBorderColorWithoutFormat = true;
       f->nonSeamlessCubeMap = true;
-      f->samplerMirrorClampToEdge = true;
+   }
+   f->samplerMirrorClampToEdge = mirror_clamp_for_arch(arch);
+   f->nullDescriptor = null_descriptor_for_arch(arch);
+   if (csf_ext_for_arch(arch)) {
+      /* gl_ViewportIndex and gl_Layer from the vertex shader, which
+       * VK_EXT_shader_viewport_index_layer already offers there; Vulkan 1.2
+       * requires both features of a device that lists it. */
+      f->shaderOutputViewportIndex = true;
+      f->shaderOutputLayer = true;
    }
    if (arch == 7) {
       f->shaderDrawParameters = true;
@@ -1271,7 +1571,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    const char *const driver_info = driver_info_for_arch(p->arch_major);
 
    *props = (struct vk_properties) {
-      .apiVersion = MALI_API_VERSION,
+      .apiVersion = api_version_for_arch(p->arch_major),
       .driverVersion = driver_version,
       .vendorID = MALI_VENDOR_ID,
       .deviceID = (uint32_t)p->gpu_id,
@@ -1360,6 +1660,10 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       /* VK_KHR_push_descriptor. panvk's value; ARMSX2 needs 7 (its TFX
        * texture set). */
       .maxPushDescriptors = 32,
+
+      /* VK_EXT_vertex_attribute_divisor: the 32-bit Divisor D field and the
+       * 5-bit Divisor R field cover every 32-bit divisor. */
+      .maxVertexAttribDivisor = UINT32_MAX,
       .maxPerStageDescriptorSamplers = MALI_MAX_DESCS_PER_TYPE,
       .maxPerStageDescriptorUniformBuffers = MALI_MAX_DESCS_PER_TYPE,
       .maxPerStageDescriptorStorageBuffers = MALI_MAX_DESCS_PER_TYPE,
@@ -1409,6 +1713,21 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
        * (vk_sync_timeline) keep 64-bit values with no limit on the gap. */
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
 
+      /* VK_KHR_maintenance4: a buffer has to fit one allocation
+       * (mali_CreateBuffer). */
+      .maxBufferSize = max_alloc,
+
+      /* VK_EXT_texel_buffer_alignment: minTexelBufferOffsetAlignment for
+       * every format, no single-texel relaxation. */
+      .storageTexelBufferOffsetAlignmentBytes = 64,
+      .storageTexelBufferOffsetSingleTexelAlignment = false,
+      .uniformTexelBufferOffsetAlignmentBytes = 64,
+      .uniformTexelBufferOffsetSingleTexelAlignment = false,
+
+      /* Vulkan 1.2: integer colour attachments take the one sample count
+       * there is (MALI_SUPPORTED_SAMPLE_COUNTS). */
+      .framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+
       /* VK_KHR_driver_properties */
       .driverID = VK_DRIVER_ID_ARM_PROPRIETARY,
       .conformanceVersion = { 0, 0, 0, 0 },
@@ -1448,6 +1767,33 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    /* VK_EXT_custom_border_color (sampler_features_for_arch). */
    if (sampler_features_for_arch(pdev->arch))
       props->maxCustomBorderColorSamplers = 4000;
+
+   /* VK_EXT_inline_uniform_block (iub_for_arch): modest limits, above
+    * Vulkan 1.3's minimums of 256 bytes and 4 blocks. A 4096-byte block
+    * takes 129 descriptor slots. */
+   if (iub_for_arch(pdev->arch)) {
+      props->maxInlineUniformBlockSize = 4096;
+      props->maxPerStageDescriptorInlineUniformBlocks = 16;
+      props->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 16;
+      props->maxDescriptorSetInlineUniformBlocks = 16;
+      props->maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 16;
+      props->maxInlineUniformTotalSize = 16 * 4096;
+   }
+
+   /* VK_EXT_robustness2 (null_descriptor_for_arch): what buffer descriptor
+    * sizes are rounded up to (mali_descriptor_set.c pack_buffer). */
+   if (null_descriptor_for_arch(pdev->arch)) {
+      props->robustStorageBufferAccessSizeAlignment = 4;
+      props->robustUniformBufferAccessSizeAlignment = 16;
+   }
+
+   /* VK_EXT_subgroup_size_control (subgroup_size_control_for_arch). */
+   if (subgroup_size_control_for_arch(pdev->arch)) {
+      props->minSubgroupSize = props->subgroupSize;
+      props->maxSubgroupSize = props->subgroupSize;
+      props->maxComputeWorkgroupSubgroups = wg / props->subgroupSize;
+      props->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   }
 
    /*
     * VK_EXT_descriptor_indexing's properties on v9 and v11 (v7 has its own
@@ -1498,6 +1844,15 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
          props->maxDescriptorSetInputAttachments;
    }
 
+   /* Clip and cull distances on v9, as on the command-stream arches
+    * below: eight in all, in the two CLIP_DIST varying slots (mali_shader.c,
+    * "Clip distances"). */
+   if (p->arch_major == 9) {
+      props->maxClipDistances = MALI_V11_MAX_CLIP_DISTANCES;
+      props->maxCullDistances = MALI_V11_MAX_CLIP_DISTANCES;
+      props->maxCombinedClipAndCullDistances = MALI_V11_MAX_CLIP_DISTANCES;
+   }
+
    /*
     * The Mali-G52 (v7) has no resource tables and takes panvk_v7's limits:
     * per set, those of the Renderer State's 16-bit sampler and texture
@@ -1512,9 +1867,47 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
     * 4096 16-byte entries (genxml v7.xml). Warps are 8 lanes
     * (pan_subgroup_size).
     */
-   if (mali_arch_is_csf(p->arch_major)) {
+   if (csf_ext_for_arch(p->arch_major)) {
       props->maxClipDistances = MALI_V11_MAX_CLIP_DISTANCES;
+      props->maxCullDistances = MALI_V11_MAX_CLIP_DISTANCES;
+      props->maxViewports = MESA_VK_MAX_VIEWPORTS;
+#if MALI_WITH_POLY
+      /* Geometry shaders: Asahi's limits for libpoly's (hk_physical_device.c). */
+      props->maxGeometryShaderInvocations = 32;
+      props->maxGeometryInputComponents = 128;
+      props->maxGeometryOutputComponents = 128;
+      props->maxGeometryOutputVertices = 1024;
+      props->maxGeometryTotalOutputComponents = 1024;
+      /* Tessellation: Asahi's limits for libpoly's. */
+      props->maxTessellationGenerationLevel = 64;
+      props->maxTessellationPatchSize = 32;
+      props->maxTessellationControlPerVertexInputComponents = 128;
+      props->maxTessellationControlPerVertexOutputComponents = 128;
+      props->maxTessellationControlPerPatchOutputComponents = 120;
+      props->maxTessellationControlTotalOutputComponents = 4216;
+      props->maxTessellationEvaluationInputComponents = 128;
+      props->maxTessellationEvaluationOutputComponents = 128;
+#endif
       props->maxCombinedClipAndCullDistances = MALI_V11_MAX_CLIP_DISTANCES;
+
+      props->lineWidthRange[1] = MALI_MAX_LINE_WIDTH;
+      props->lineWidthGranularity = 1.0f / 128.0f;
+
+      /* VK_KHR_shader_float_controls: panvk's values for v9 and later.
+       * One flush-to-zero mode per shader covers FP16 and FP32 together
+       * (ftz_mode, mali_shader.c); no FP64. */
+      props->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+      props->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+      props->shaderSignedZeroInfNanPreserveFloat16 = true;
+      props->shaderSignedZeroInfNanPreserveFloat32 = true;
+      props->shaderDenormPreserveFloat16 = true;
+      props->shaderDenormPreserveFloat32 = true;
+      props->shaderDenormFlushToZeroFloat16 = true;
+      props->shaderDenormFlushToZeroFloat32 = true;
+      props->shaderRoundingModeRTEFloat16 = true;
+      props->shaderRoundingModeRTEFloat32 = true;
+      props->shaderRoundingModeRTZFloat16 = true;
+      props->shaderRoundingModeRTZFloat32 = true;
    }
    if (p->arch_major == 7) {
       props->maxClipDistances = MALI_V7_MAX_CLIP_DISTANCES;

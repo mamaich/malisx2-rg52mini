@@ -59,6 +59,19 @@ struct mali_cmd_slab {
    /* Kept on the device's free list for reuse: a standard slab, or on v7
     * a 1 MiB slab (else a dedicated BO). */
    bool recycle;
+   /* A MALI_WLS_SLAB_SIZE slab, kept on the device's free_wls_slabs. */
+   bool wls;
+   /* A TLS buffer, kept on the device's free_tls_slabs. */
+   bool tls;
+};
+
+#define MALI_WLS_SLAB_SIZE (4ull << 20)
+#define MALI_FREE_WLS_SLABS_MAX 16
+#define MALI_FREE_TLS_SLABS_MAX 4
+
+/* The slab a command buffer carves its dispatches' WLS buffers from. */
+struct mali_wls_state {
+   uint64_t gpu, size, used;
 };
 
 struct mali_ptr {
@@ -229,6 +242,11 @@ struct mali_render_state {
     * prebuilt stores the stream builder does not track (emit_ubo_push);
     * flush_tiling waits for them. */
    bool ubo_stores;
+   /* A compute job ran on the vertex/tiler stream in this pass
+    * (cmd_vt_dispatch). It takes an iterator entry of its own, and the
+    * draws after it signal that one, so the draws before it signal another
+    * entry than the one the end of the pass waits for (flush_tiling). */
+   bool vt_jobs;
    struct mali_render_desc desc;
 
    /* Tile-buffer layout (pan_select_fb_tile_size). */
@@ -300,6 +318,12 @@ enum mali_gfx_dirty {
    MALI_GFX_DIRTY_ALL      = (1u << 11) - 1,
 };
 
+/* mali_gfx_draw_state::dynoff_pending. */
+#define MALI_GFX_DYNOFF_VS_SRT (1u << 0)
+#define MALI_GFX_DYNOFF_FS_SRT (1u << 1)
+#define MALI_GFX_DYNOFF_VS_FAU (1u << 2)
+#define MALI_GFX_DYNOFF_FS_FAU (1u << 3)
+
 struct mali_gfx_draw_state {
    struct mali_graphics_pipeline *pipeline;
    uint32_t dirty;
@@ -335,15 +359,36 @@ struct mali_gfx_draw_state {
    const struct vk_vertex_input_state *vi;
    const uint16_t *vi_strides;
 
+   /* The last geometry-shader draw's libpoly parameter blocks, which its
+    * rasterization shader reads (mali_cmd_draw.c draw_gs). */
+   uint64_t poly_vertex_params, poly_geometry_params, poly_tess_params;
+   /* The tessellator's heap was emptied in this command buffer. */
+   bool poly_heap_reset;
+
+   /* The viewport this pass of a draw goes to: 0, or for a pipeline whose
+    * vertex shader writes gl_ViewportIndex, each viewport in turn
+    * (mali_cmd_draw.c). */
+   uint32_t vp_pass;
+
    /* The mali_gfx_bind table keys of the tables in SRT_0 and SRT_2. */
    uint32_t vs_srt_key, fs_srt_key;
    /* Descriptor sets bound since each stage's table was built. */
    uint32_t vs_sets_dirty, fs_sets_dirty;
+   /* v9 and later: dynamic offsets that changed in a bind, one bit per
+    * dynamic buffer of each set, since the vertex [0] and fragment [1]
+    * stage's table (srt) or FAU block (fau) was built. A rebind of the
+    * set already bound with only new offsets leaves vs/fs_sets_dirty
+    * alone; the draw rebuilds what reads a changed offset
+    * (mali_gfx_dynoff_dirty). dynoff_pending: MALI_GFX_DYNOFF_* bits of
+    * the arrays that may hold a bit. */
+   uint32_t dynoff_srt[2][MALI_MAX_SETS];
+   uint32_t dynoff_fau[2][MALI_MAX_SETS];
+   uint32_t dynoff_pending;
 
-   /* What the IDVS staging registers hold (0..63 on v10 and v11, 0..65 on
-    * v12), per 32-bit register, where regs_valid says it is known: a draw
-    * writes only the registers whose value changes. Only mali_cmd_draw.c
-    * writes these registers; anything else that does clears regs_valid. */
+   /* What the IDVS staging registers hold (0..63 on v10 and v11, 0..65 on v12),
+    * per 32-bit register, where regs_valid says it is known: a draw writes
+    * only the registers whose value changes. Only mali_cmd_draw.c writes
+    * these registers; anything else that does clears regs_valid. */
    BITSET_DECLARE(regs_valid, 66);
    uint32_t regs[66];
 
@@ -379,6 +424,10 @@ MALI_PER_ARCH_DECL(void, cmd_dispatch_meta,
  * first use; NULL with the command buffer's error set on failure. */
 MALI_PER_ARCH_DECL(const struct mali_shader *, cmd_meta_shader,
                    (struct mali_cmd_buffer *cmd, unsigned m));
+
+/* Compiles the tessellator's shaders for a domain (0 isolines, 1
+ * triangles, 2 quads) ahead of the first draw. */
+MALI_PER_ARCH_DECL(void, meta_tess_warm, (struct mali_device *dev, unsigned domain));
 
 /* The internal copy/fill shaders, blend shaders and internal fragment
  * shaders of a device, freed at device destruction (mali_cmd_copy.c). */
@@ -489,7 +538,9 @@ MALI_PER_ARCH_DECL(void, cmd_bind_graphics,
                    (struct mali_cmd_buffer *cmd, struct mali_graphics_pipeline *p));
 
 /* The FAU block of a graphics-stage shader: its used sysval words, then
- * its used push-constant words, then promoted constants. `sysvals` is a
+ * its used push-constant words, its constants, its pushed uniform-buffer
+ * words (zero; the GPU copies them), the dynamic offsets it reads (from
+ * cmd->gfx.desc), then promoted constants. `sysvals` is a
  * struct mali_graphics_sysvals. Returns the GPU address with the word
  * count in bits 56+, or 0 on failure / no FAU. */
 MALI_PER_ARCH_DECL(uint64_t, cmd_gfx_fau,
@@ -500,18 +551,21 @@ MALI_PER_ARCH_DECL(uint64_t, cmd_gfx_fau,
  * push-uniforms system value is the block's own address):
  * s->fau.total_count words into out, which has room for
  * MALI_FAU_WORD_COUNT. The pushed uniform-buffer words are zero here; the
- * GPU copies them in. For a caller that compares a block before it
- * builds one (mali_jm_cmd_draw_v7.c). */
+ * GPU copies them in. desc gives the dynamic uniform buffer offsets the
+ * shader adds on v9 and later (NULL on v7). For a caller that compares a
+ * block before it builds one (mali_jm_cmd_draw_v7.c). */
 MALI_PER_ARCH_DECL(void, cmd_gfx_fau_words,
                    (const struct mali_shader *s, const void *sysvals, const void *push,
-                    uint32_t push_size, uint64_t block, uint64_t *out));
+                    uint32_t push_size, const struct mali_desc_state *desc, uint64_t block,
+                    uint64_t *out));
 
 /* The same block written at out, whose GPU address is self, for blocks the
  * caller allocates itself (v10/v11 indirect draws: one per draw). */
 #if !defined(PAN_ARCH) || PAN_ARCH >= 10
 MALI_PER_ARCH_DECL(void, gfx_fau_fill,
                    (const struct mali_shader *s, const void *sysvals, const void *push,
-                    uint32_t push_size, uint64_t self, void *out));
+                    uint32_t push_size, const struct mali_desc_state *desc, uint64_t self,
+                    void *out));
 #endif
 
 /* ---------------------------------------------------------------------- */
@@ -569,7 +623,8 @@ enum mali_meta_fs_op {
                                 * after the colour ones */
    MALI_META_FS_COPY,          /* raw copy into an AFBC target read as a
                                 * uint format of its block size (on v7 in
-                                * its copy format, copy_dst_fmt): inside the
+                                * its copy format, copy_dst_fmt; on v7 also
+                                * a z_op, into an AFBC depth target): inside the
                                 * area, the source block at the fragment's
                                 * position + copy_delta (texture 0 when
                                 * copy_src_tex, else a raw surface in memory);
@@ -626,7 +681,8 @@ struct mali_meta_fs_key {
  * plane's own as on v9 and v11: a copy into or out of an AFBC plane reads
  * or writes it in its own format (sRGB as UNORM) and the shader converts
  * to and from the block's bits. RAW: no conversion. One per format v7
- * makes AFBC (mali_image.c v7_afbc_format).
+ * makes AFBC (mali_image.c v7_afbc_format); the Z32_FLOAT depth plane is
+ * R32F, read as a depth texture and written as the fragment's depth.
  */
 enum mali_meta_copy_fmt {
    MALI_META_COPY_FMT_RAW = 0,
@@ -634,6 +690,7 @@ enum mali_meta_copy_fmt {
    MALI_META_COPY_FMT_R8G8,
    MALI_META_COPY_FMT_R8G8B8A8,
    MALI_META_COPY_FMT_R5G6B5,
+   MALI_META_COPY_FMT_R32F,
    MALI_META_COPY_FMT_COUNT,
 };
 
@@ -646,6 +703,7 @@ mali_meta_copy_fmt_pipe(enum mali_meta_copy_fmt f)
    case MALI_META_COPY_FMT_R8G8: return PIPE_FORMAT_R8G8_UNORM;
    case MALI_META_COPY_FMT_R8G8B8A8: return PIPE_FORMAT_R8G8B8A8_UNORM;
    case MALI_META_COPY_FMT_R5G6B5: return PIPE_FORMAT_R5G6B5_UNORM;
+   case MALI_META_COPY_FMT_R32F: return PIPE_FORMAT_R32_FLOAT;
    default: return PIPE_FORMAT_NONE;
    }
 }

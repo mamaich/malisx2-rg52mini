@@ -341,10 +341,9 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
     * tile (fix_frame_mode). Only several or wide targets make the v7 tile
     * that small. */
    if (tw < AFBC_BLOCK || th < AFBC_BLOCK) {
-      for (unsigned i = 0; i < desc->rt_count; i++) {
-         struct mali_fb_target *t = &r->desc.rt[i];
-         if (target_is_afbc(t) && t->store)
-            t->always_write = true;
+      for (unsigned i = 0; i < n; i++) {
+         if (target_is_afbc(targets[i]) && targets[i]->store)
+            targets[i]->always_write = true;
       }
    }
 #endif
@@ -791,31 +790,30 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
    }
 
 #if PAN_ARCH < 9
-   /* v7 stencil images are never AFBC (mali_image.c v7_can_use_afbc); a
-    * D32 depth one may be (v7_afbc_depth). */
-   assert(!target_is_afbc(st));
+   /* On v7 only a D32_SFLOAT depth image is AFBC (MALISX2_V7_AFBC_DEPTH),
+    * and it has no stencil plane: the AFBC depth target's body pointer is
+    * the stencil target's base (mali_image.c v7_can_use_afbc). */
+   assert(!target_is_afbc(st) && !(target_is_afbc(zt) && st->image && st->store));
 #endif
    if (zt->image && zt->store && target_is_afbc(zt)) {
       uint64_t header;
       uint32_t body, row;
       target_afbc_mem(zt, layer, &header, &body, &row);
-#if PAN_ARCH < 9
-      /* As the colour targets (pack_rt_afbc): the body's address, the row
-       * stride in header tiles. */
-      const enum pipe_format zpf = zt->image->planes[zt->plane].format;
-      const uint32_t zrow_blocks = row / (MALI_AFBC_HEADER_BYTES * mali_afbc_header_tile_sbs(zpf));
-#endif
       pan_pack(&part, ZS_CRC_EXTENSION, cfg) {
          cfg.afbc_zs.write_format = zs_write_format(zt->format);
          cfg.afbc_zs.block_format = MALI_BLOCK_FORMAT_AFBC_TILED;
          cfg.afbc_zs.reverse_issue_order = afbc_reverse_issue_order(r);
          cfg.afbc_zs.header = header;
-#if PAN_ARCH >= 9
+#if PAN_ARCH < 9
+         /* pan_emit_afbc_zs_attachment at PAN_ARCH 7: an absolute body
+          * pointer and the header row stride in superblocks. */
+         const enum pipe_format pf = zt->image->planes[zt->plane].format;
+         cfg.afbc_zs.body = header + body;
+         cfg.afbc_zs.header_row_stride =
+            row / (MALI_AFBC_HEADER_BYTES * mali_afbc_header_tile_sbs(pf));
+#else
          cfg.afbc_zs.body_offset = body;
          cfg.afbc_zs.header_row_stride = row;
-#else
-         cfg.afbc_zs.body = header + body;
-         cfg.afbc_zs.header_row_stride = zrow_blocks;
 #endif
       }
       pan_merge(&desc, &part, ZS_CRC_EXTENSION);
@@ -1154,6 +1152,8 @@ MALI_PER_ARCH(fb_fill_tsd)(struct mali_cmd_buffer *cmd, struct mali_render_state
 /* ---------------------------------------------------------------------- */
 /* vkCmdBeginRendering / vkCmdEndRendering                                 */
 
+/* LOAD_OP_NONE takes the default branch, as DONT_CARE: no preload and no
+ * clear, so the image is not read, and the target starts undefined. */
 static enum mali_att_load
 att_load(VkAttachmentLoadOp op)
 {
@@ -1164,6 +1164,10 @@ att_load(VkAttachmentLoadOp op)
    }
 }
 
+/* STORE_OP_NONE as DONT_CARE: no writeback. Only a store writes a target
+ * to memory (there is no incremental rendering), so a target the pass did
+ * not write keeps what the image held, and one it wrote may be left
+ * undefined. */
 static bool
 att_store(const VkRenderingAttachmentInfo *att)
 {
@@ -1185,6 +1189,71 @@ set_target(struct mali_fb_target *t, const struct mali_image_view *view, unsigne
    t->store = att_store(att);
 }
 
+/*
+ * A render pass instance split by suspending and resuming is one instance to
+ * the application: its load ops apply where it begins and its store ops
+ * where it ends. Here each part is a pass of its own, so a part that is
+ * suspended stores every target and a part that resumes loads every target
+ * (and clears none). Every part has the same attachments and ops (a
+ * specification rule), so a suspended part knows the last part's store op:
+ * with STORE_OP_NONE the image must keep what it held where nothing was
+ * drawn, so a target that would start undefined is loaded first and its
+ * store writes back what it read.
+ */
+static void
+split_target(struct mali_fb_target *t, const VkRenderingAttachmentInfo *att,
+             VkRenderingFlags flags)
+{
+   if (!t->image)
+      return;
+   if (flags & VK_RENDERING_RESUMING_BIT)
+      t->load = MALI_ATT_LOAD_LOAD;
+   if (flags & VK_RENDERING_SUSPENDING_BIT) {
+      if (att->storeOp == VK_ATTACHMENT_STORE_OP_NONE && t->load == MALI_ATT_LOAD_DONT_CARE)
+         t->load = MALI_ATT_LOAD_LOAD;
+      t->store = true;
+   }
+}
+
+/*
+ * The targets of one part of a split instance, and before a resumed part a
+ * barrier: its loads read what the part before it stored, through the
+ * texture caches, with nothing the application records in between to order
+ * them.
+ */
+static void
+split_pass(VkCommandBuffer commandBuffer, struct mali_render_desc *d,
+           const VkRenderingInfo *info)
+{
+   for (uint32_t i = 0; i < info->colorAttachmentCount; i++)
+      split_target(&d->rt[i], &info->pColorAttachments[i], info->flags);
+   if (info->pDepthAttachment)
+      split_target(&d->z, info->pDepthAttachment, info->flags);
+   if (info->pStencilAttachment)
+      split_target(&d->s, info->pStencilAttachment, info->flags);
+
+   if (!(info->flags & VK_RENDERING_RESUMING_BIT))
+      return;
+   const VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = stages,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = stages,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   MALI_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &dep);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderingInfo *info)
 {
@@ -1197,8 +1266,6 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
    uint32_t w = UINT32_MAX, h = UINT32_MAX;
    bool bound = false;
 
-   if (info->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
-      vk_logw(VK_LOG_OBJS(cmd), "malisx2: suspended/resumed rendering is not supported");
    if (info->viewMask)
       vk_logw(VK_LOG_OBJS(cmd), "malisx2: multiview rendering is not supported");
 
@@ -1258,6 +1325,8 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
    d.height = MAX2(d.height, 1);
    d.layer_count = MAX2(d.layer_count, 1);
 
+   if (info->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
+      split_pass(commandBuffer, &d, info);
    MALI_PER_ARCH(cmd_render_begin)(cmd, &d);
 }
 

@@ -71,6 +71,26 @@
 #include "mali_image.h"
 #include "mali_pipeline.h"
 #include "mali_vk.h"
+#if PAN_ARCH >= 10
+#include "mali_queue.h"
+#endif
+
+/* Mesa's pan_compute_npot_divisor: the fixed-point reciprocal of a divisor
+ * that is not a power of two. */
+static inline unsigned
+compute_npot_divisor(unsigned hw_divisor, unsigned *divisor_r, unsigned *divisor_e)
+{
+   const unsigned r = util_logbase2(hw_divisor);
+   const uint64_t shift_hi = 32 + r;
+   const uint64_t t = (uint64_t)1 << shift_hi;
+   const uint64_t f0 = t + hw_divisor / 2;
+   const uint64_t fi = f0 / hw_divisor;
+   const uint64_t ff = f0 - fi * hw_divisor;
+   const uint64_t d = fi - (1ull << 31);
+   *divisor_r = r;
+   *divisor_e = ff > hw_divisor / 2 ? 1 : 0;
+   return d;
+}
 
 /* ---------------------------------------------------------------------- */
 /* Compute                                                                 */
@@ -153,9 +173,14 @@ mali_compute_task_axis(const struct mali_thread_props *tp, const struct mali_sha
    const unsigned wgs_per_core = (unsigned)MIN2(DIV_ROUND_UP(total, tp->core_count), UINT32_MAX);
    unsigned wgs_per_task = CLAMP(threads_per_task / threads_per_wg, 1, wgs_per_core);
 
+   /* Not split along an axis of one workgroup: on the vertex/tiler
+    * stream a job split along X with a grid of 1 x N runs its N rows one
+    * after the other (the software vertex shader of an instanced geometry
+    * or tessellation draw took 125 us for 64 instances, 20 us split along
+    * Y). */
    *inc = wgs_per_task;
    for (unsigned i = 0; i < 2; i++) {
-      if (*inc <= groups[i])
+      if (*inc <= groups[i] && groups[i] > 1)
          break;
       (*axis)++;
       *inc /= groups[i];
@@ -332,10 +357,15 @@ mali_cmd_tls_size_field(const struct mali_cmd_buffer *cmd)
  * count is not known yet: its WLS gets as many instances as the cores can
  * hold at once (as panvk's pan_calc_wls_instances), which is also the most
  * any dispatch gets, so the buffer is sized by the hardware's thread
- * limits and the shader, not by a workgroup count. */
+ * limits and the shader, not by a workgroup count.
+ *
+ * Each dispatch has its own WLS range, as dispatches may run at the same
+ * time. On CSF a full slab is used again from the start once the stream has
+ * waited for its jobs; vt is a dispatch on the vertex/tiler stream, which
+ * waits for each job (cmd_vt_dispatch). */
 static inline uint64_t
-mali_compute_tsd(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
-                 const struct mali_thread_props *tp, const uint32_t groups[3])
+mali_compute_tsd_in(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
+                    const struct mali_thread_props *tp, const uint32_t groups[3], bool vt)
 {
    struct mali_device *dev = cmd->dev;
    uint64_t tls_ptr = 0, wls_ptr = 0;
@@ -360,24 +390,56 @@ mali_compute_tsd(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
                           util_next_power_of_two(groups[2]);
       wls_instances = MIN2(dispatch, max_per_core);
       wls_size = util_next_power_of_two(MAX2(cs->info.wls_size, 128));
-      uint64_t total = (uint64_t)wls_size * wls_instances * tp->core_id_range;
+      uint64_t total = ALIGN_POT((uint64_t)wls_size * wls_instances * tp->core_id_range, 4096);
 
       /* 4 KiB aligned and inside one 4 GiB window (the descriptor's
-       * requirement): its own allocation, kept in one 4 GiB page. */
-      struct mali_cmd_slab *s = calloc(1, sizeof(*s));
-      const struct mali_kbase_alloc_info ai = {
-         .size = total,
-         .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_TLS |
-                                                KB_MEM_GPU_VA_SAME_4GB_PAGE),
-         .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL_TLS,
-      };
-      if (!s || mali_kbase_alloc(dev->kbase, &ai, &s->bo) != MALI_KBASE_SUCCESS) {
-         free(s);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return 0;
+       * requirement): carved from a slab kept in one 4 GiB page, each
+       * dispatch its own range as they may run at the same time. */
+#if PAN_ARCH >= 10
+      struct mali_wls_state *w = vt ? &cmd->wls_vt : &cmd->wls;
+      if (w->used + total > w->size && total <= w->size) {
+         cs_wait_slots(mali_cmd_cs(cmd, vt ? MALI_SUBQUEUE_VERTEX_TILER : MALI_SUBQUEUE_COMPUTE),
+                       dev->csf->sb.all_iters_mask);
+         w->used = 0;
       }
-      list_addtail(&s->link, &cmd->slabs);
-      wls_ptr = s->bo.gpu_va;
+#else
+      struct mali_wls_state *w = &cmd->wls;
+      (void)vt;
+#endif
+      if (w->used + total > w->size) {
+         const bool std = total <= MALI_WLS_SLAB_SIZE;
+         struct mali_cmd_slab *s = NULL;
+         if (std) {
+            simple_mtx_lock(&dev->slab_lock);
+            if (!list_is_empty(&dev->free_wls_slabs)) {
+               s = list_first_entry(&dev->free_wls_slabs, struct mali_cmd_slab, link);
+               list_del(&s->link);
+               dev->free_wls_slab_count--;
+            }
+            simple_mtx_unlock(&dev->slab_lock);
+         }
+         if (!s) {
+            s = calloc(1, sizeof(*s));
+            const struct mali_kbase_alloc_info ai = {
+               .size = std ? MALI_WLS_SLAB_SIZE : total,
+               .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_TLS |
+                                                      KB_MEM_GPU_VA_SAME_4GB_PAGE),
+               .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL_TLS,
+            };
+            if (!s || mali_kbase_alloc(dev->kbase, &ai, &s->bo) != MALI_KBASE_SUCCESS) {
+               free(s);
+               vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               return 0;
+            }
+            s->wls = std;
+         }
+         list_addtail(&s->link, &cmd->slabs);
+         w->gpu = s->bo.gpu_va;
+         w->size = s->bo.size;
+         w->used = 0;
+      }
+      wls_ptr = w->gpu + w->used;
+      w->used += total;
    }
 
    struct mali_ptr p = mali_cmd_alloc(cmd, pan_size(LOCAL_STORAGE), 64);
@@ -408,6 +470,13 @@ mali_compute_tsd(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
    return p.gpu;
 }
 
+static inline uint64_t
+mali_compute_tsd(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
+                 const struct mali_thread_props *tp, const uint32_t groups[3])
+{
+   return mali_compute_tsd_in(cmd, cs, tp, groups, false);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Graphics: FAU (the block itself is mali_cmd_gfx_fau, in mali_cmd_state.c) */
 
@@ -425,7 +494,7 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
 
    /* Viewport transform (the vertex shader applies it): scale (w/2, h/2,
     * zmax - zmin), offset (x + w/2, y + h/2, zmin). */
-   const VkViewport *vp = &dyn->vp.viewports[0];
+   const VkViewport *vp = &dyn->vp.viewports[d->vp_pass];
    sv->viewport[0].scale = 0.5f * vp->width;
    sv->viewport[1].scale = 0.5f * vp->height;
    sv->viewport[2].scale = vp->maxDepth - vp->minDepth;
@@ -437,6 +506,12 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
    sv->vs.base_instance = d->base_instance;
    sv->draw_id = d->draw_id;
    sv->vs.noperspective_varyings = p->bind.noperspective;
+   sv->vs.viewport_pass = d->vp_pass;
+   sv->vs.provoking_last =
+      dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+   sv->poly.vertex_params = d->poly_vertex_params;
+   sv->poly.geometry_params = d->poly_geometry_params;
+   sv->poly.tess_params = d->poly_tess_params;
 #if PAN_ARCH >= 9
    /* On v7 these words are v7_desc.sets, which the v7 draw fills: BLEND
     * reads the Blend descriptors from the blend FAU slots (mali_shader.h). */
@@ -526,10 +601,12 @@ mali_gfx_pack_dyn_bufs(const struct mali_shader_desc_info *di, const struct mali
       uint32_t idx = MALI_COPY_DESC_HANDLE_INDEX(h);
       const struct mali_descriptor_set *s = desc->sets[set];
       uint8_t *o = out + i * MALI_DESCRIPTOR_SIZE;
-      if (s)
-         MALI_PER_ARCH(descriptor_set_pack_dyn_buf)(s, idx, desc->dyn_offsets[set][idx], o);
-      else
+      if (!s)
          memset(o, 0, MALI_DESCRIPTOR_SIZE);
+      else if (di->dyn_unbaked_mask & BITFIELD_BIT(i))
+         MALI_PER_ARCH(descriptor_set_pack_dyn_buf_base)(s, idx, o);
+      else
+         MALI_PER_ARCH(descriptor_set_pack_dyn_buf)(s, idx, desc->dyn_offsets[set][idx], o);
    }
 }
 
@@ -609,10 +686,13 @@ mali_gfx_pack_attrib(const struct vk_vertex_input_state *vi, const uint16_t *str
          cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
          cfg.divisor_r = __builtin_ctz(bs->divisor);
       } else {
-         /* Not reachable for ARMSX2 (no divisors); the NPOT magic numbers
-          * are not implemented. */
-         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
+         unsigned divisor_r = 0, divisor_e = 0;
+         const unsigned divisor_d = compute_npot_divisor(bs->divisor, &divisor_r, &divisor_e);
+         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_NPOT_DIVISOR;
          cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
+         cfg.divisor_r = divisor_r;
+         cfg.divisor_e = divisor_e;
+         cfg.divisor_d = divisor_d;
       }
    }
 }
@@ -673,10 +753,9 @@ mali_gfx_pack_vs_drv(struct mali_cmd_buffer *cmd, const struct mali_shader *vs,
  * (mali_gfx_pack_vs_drv). 0 on failure. *drv (when not NULL): table 0's
  * address, where attribute i's descriptor is the i-th. */
 static inline uint64_t
-mali_gfx_vs_srt_drv(struct mali_cmd_buffer *cmd, uint64_t *drv)
+mali_gfx_shader_vs_srt(struct mali_cmd_buffer *cmd, const struct mali_shader *vs, uint64_t *drv)
 {
    const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
-   const struct mali_shader *vs = d->pipeline->vs;
    const struct vk_vertex_input_state *vi = d->vi;
    uint32_t vb_offset, vb_count;
    const uint32_t count = mali_gfx_vs_drv_count(vs, vi, &vb_offset, &vb_count);
@@ -687,6 +766,14 @@ mali_gfx_vs_srt_drv(struct mali_cmd_buffer *cmd, uint64_t *drv)
    if (drv)
       *drv = p.gpu;
    return mali_gfx_res_table(cmd, vs, &cmd->gfx.desc, p.gpu, count);
+}
+
+/* The same for a shader that takes a vertex shader's table (a geometry
+ * shader's compute shaders, mali_cmd_draw.c). */
+static inline uint64_t
+mali_gfx_vs_srt_drv(struct mali_cmd_buffer *cmd, uint64_t *drv)
+{
+   return mali_gfx_shader_vs_srt(cmd, cmd->gfx.draw.pipeline->vs, drv);
 }
 
 static inline uint64_t
@@ -1014,8 +1101,9 @@ mali_gfx_scissor_rect(const struct mali_cmd_buffer *cmd, int *minx_out, int *min
                       int *maxx_out, int *maxy_out)
 {
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   const VkViewport *vp = &dyn->vp.viewports[0];
-   const VkRect2D *sc = &dyn->vp.scissors[0];
+   const uint32_t pass = cmd->gfx.draw.vp_pass;
+   const VkViewport *vp = &dyn->vp.viewports[pass];
+   const VkRect2D *sc = &dyn->vp.scissors[pass];
 
    int minx = (int)vp->x;
    int maxx = (int)(vp->x + vp->width);
@@ -1079,7 +1167,7 @@ mali_gfx_scissor_box(const struct mali_cmd_buffer *cmd)
 static inline void
 mali_gfx_viewport(const struct mali_cmd_buffer *cmd, uint64_t words[2])
 {
-   const VkViewport *vp = &cmd->vk.dynamic_graphics_state.vp.viewports[0];
+   const VkViewport *vp = &cmd->vk.dynamic_graphics_state.vp.viewports[cmd->gfx.draw.vp_pass];
    int minx = (int)vp->x;
    int maxx = (int)(vp->x + vp->width);
    int miny = (int)MIN2(vp->y, vp->y + vp->height);
@@ -1219,6 +1307,62 @@ mali_gfx_collect_dynamic_dirty(struct mali_cmd_buffer *cmd)
  * register spills on every draw.
  */
 
+
+#if PAN_ARCH >= 9
+/* Whether an entry of mask (bits over s's dyn_bufs) names a dynamic buffer
+ * whose bit is set in changed (per set, bit = dynamic buffer index). */
+static inline bool
+mali_gfx_dynoff_hit(const struct mali_shader *s, const uint32_t *changed, uint32_t mask)
+{
+   u_foreach_bit(i, mask) {
+      const uint32_t h = s->desc.dyn_bufs.map[i];
+      if (changed[MALI_COPY_DESC_HANDLE_SET(h)] & BITFIELD_BIT(MALI_COPY_DESC_HANDLE_INDEX(h)))
+         return true;
+   }
+   return false;
+}
+
+/* Dynamic offsets changed in a rebind of the bound set (gfx_note_bind,
+ * mali_cmd_state.c): a stage's table again when the slot holds the
+ * offset, its FAU block again when the shader reads the offset or pushed
+ * words from FAU. The bits are cleared when the table or block is built. */
+static inline void
+mali_gfx_dynoff_dirty(struct mali_gfx_draw_state *d, const struct mali_graphics_pipeline *p)
+{
+   const struct mali_shader *st[2] = {p->vs, p->fs};
+   static const uint32_t srt_bit[2] = {MALI_GFX_DYNOFF_VS_SRT, MALI_GFX_DYNOFF_FS_SRT};
+   static const uint32_t fau_bit[2] = {MALI_GFX_DYNOFF_VS_FAU, MALI_GFX_DYNOFF_FS_FAU};
+   static const uint32_t srt_dirty[2] = {MALI_GFX_DIRTY_VS_SRT, MALI_GFX_DIRTY_FS_SRT};
+   static const uint32_t fau_dirty[2] = {MALI_GFX_DIRTY_VS_FAU, MALI_GFX_DIRTY_FS_FAU};
+
+   for (unsigned k = 0; k < 2; k++) {
+      const struct mali_shader *s = st[k];
+      if (!s || !s->desc.dyn_bufs.count)
+         continue;
+      const uint32_t baked =
+         BITFIELD_MASK(s->desc.dyn_bufs.count) & ~s->desc.dyn_unbaked_mask;
+      if ((d->dynoff_pending & srt_bit[k]) && mali_gfx_dynoff_hit(s, d->dynoff_srt[k], baked))
+         d->dirty |= srt_dirty[k];
+      if ((d->dynoff_pending & fau_bit[k]) &&
+          mali_gfx_dynoff_hit(s, d->dynoff_fau[k], s->desc.dyn_fau_mask))
+         d->dirty |= fau_dirty[k];
+   }
+}
+
+/* A stage's table (k = 0 vertex, 1 fragment) or FAU block was built with
+ * the current offsets. */
+static inline void
+mali_gfx_dynoff_built(struct mali_gfx_draw_state *d, unsigned k, bool fau)
+{
+   const uint32_t bit = fau ? (k ? MALI_GFX_DYNOFF_FS_FAU : MALI_GFX_DYNOFF_VS_FAU)
+                            : (k ? MALI_GFX_DYNOFF_FS_SRT : MALI_GFX_DYNOFF_VS_SRT);
+   if (d->dynoff_pending & bit) {
+      memset(fau ? d->dynoff_fau[k] : d->dynoff_srt[k], 0, sizeof(d->dynoff_srt[k]));
+      d->dynoff_pending &= ~bit;
+   }
+}
+#endif
+
 /* Step 1. *dbk_out: the pipeline's words repacked from dynamic state
  * (gfx.draw.dyn_baked) when the pipeline has any, else NULL (the bind
  * block's words apply). False on allocation failure. */
@@ -1270,6 +1414,16 @@ mali_gfx_update_dirty(struct mali_cmd_buffer *cmd, const struct mali_draw_info *
             .vs = p->vs,
             .fs = p->fs,
             .view_mask = p->state.rp.view_mask,
+#if MALI_WITH_POLY && PAN_ARCH >= 10
+            .has_gs = p->gs != NULL,
+            .gs_prim = p->gs ? p->gs->info.mode : 0,
+            .has_tess = p->tess != NULL,
+            .tess_prim = !p->tess              ? 0
+                         : p->tess->points     ? MESA_PRIM_POINTS
+                         : p->tess->mode == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES
+                                                                   : MESA_PRIM_TRIANGLES,
+            .tess_ccw = p->tess && p->tess->ccw,
+#endif
          };
          d->dyn_baked.uses_dynamic_state = true;
          MALI_PER_ARCH(gfx_pack_state)(&in, &d->dyn_baked);
@@ -1299,6 +1453,10 @@ mali_gfx_update_dirty(struct mali_cmd_buffer *cmd, const struct mali_draw_info *
       d->dirty |= MALI_GFX_DIRTY_VS_SRT;
    if (d->fs_sets_dirty & bd->fs_sets)
       d->dirty |= MALI_GFX_DIRTY_FS_SRT;
+#if PAN_ARCH >= 9
+   if (unlikely(d->dynoff_pending))
+      mali_gfx_dynoff_dirty(d, p);
+#endif
 #if PAN_ARCH < 9
    /* v7: the draw marks a stage's FAU group for its uniform-buffer words
     * when the stage's tables or dynamic offsets change
@@ -1369,6 +1527,9 @@ mali_gfx_build_vs_fau(struct mali_cmd_buffer *cmd, const struct mali_graphics_sy
                                              sizeof(cmd->push_constants));
    if (vs->fau.total_count && !fau)
       return false;
+#if PAN_ARCH >= 9
+   mali_gfx_dynoff_built(&cmd->gfx.draw, 0, true);
+#endif
    *out = fau;
    return true;
 }
@@ -1382,6 +1543,9 @@ mali_gfx_build_fs_fau(struct mali_cmd_buffer *cmd, const struct mali_graphics_sy
                                                   sizeof(cmd->push_constants)) : 0;
    if (fs && fs->fau.total_count && !fau)
       return false;
+#if PAN_ARCH >= 9
+   mali_gfx_dynoff_built(&cmd->gfx.draw, 1, true);
+#endif
    *out = fau;
    return true;
 }
@@ -1399,6 +1563,7 @@ mali_gfx_build_vs_srt(struct mali_cmd_buffer *cmd, uint64_t *out)
    *out = srt;
    d->vs_srt_key = d->pipeline->bind.vs_srt_key;
    d->vs_sets_dirty = 0;
+   mali_gfx_dynoff_built(d, 0, false);
    return true;
 }
 
@@ -1413,6 +1578,7 @@ mali_gfx_build_fs_srt(struct mali_cmd_buffer *cmd, uint64_t *out)
    *out = srt;
    d->fs_srt_key = p->bind.fs_srt_key;
    d->fs_sets_dirty = 0;
+   mali_gfx_dynoff_built(d, 1, false);
    return true;
 }
 

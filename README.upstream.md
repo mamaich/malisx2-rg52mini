@@ -21,6 +21,12 @@ compiler (Mesa's Bifrost compiler on v7); the driver is built on Mesa's
 shared Vulkan runtime. Midgard, the arch 6 Bifrost parts (G71, G72) and
 arch 13 on are not served.
 
+On v10, v11 and v12, geometry and tessellation shaders are run through
+Mesa's libpoly: geometry shaders by the vertex shader of the draw,
+tessellation by compute jobs on the vertex/tiler stream
+(`src/vk/cl/mali_tess.cl`). Patches whose tessellation levels are constant
+when the pipeline is created use a pattern tessellated on the CPU instead.
+
 ## Building
 
 The driver builds against Mesa sources checked out at `mesa/`: branch
@@ -40,6 +46,15 @@ Host (Linux):
 Needs meson >= 1.7, ninja, a C/C++ compiler, rustc >= 1.85, bindgen >= 0.71.1
 (not 0.72.0, 0.73.0 or 0.73.1) and Python 3 with mako and PyYAML.
 `meson setup` downloads eight small Rust crates (`subprojects/`).
+
+Geometry and tessellation shaders (v10 and later) also need two of Mesa's
+host tools at build time, `mesa_clc` and `vtn_bindgen2`, built from the
+Mesa commit `meson.build` pins (Mesa's `-Dmesa-clc=enabled
+-Dinstall-mesa-clc=true`, which needs LLVM 15 or later with clang, its
+SPIRV-LLVM-Translator and SPIRV-Tools 2024.1 or later) and found on
+`PATH`. Without them the driver is built without those two stages;
+`-Dpoly=enabled` makes their absence an error. Release packs are built
+with `-Dpoly=enabled`.
 
 Android (arm64, API level 29) is a cross build with the NDK r28c at
 `~/Android/Sdk/ndk/28.2.13676358` (see `cross/android-aarch64.ini`):
@@ -86,7 +101,9 @@ timestamps per render pass, dispatch and draw, captures of the submitted
 command streams, or the shaders it compiles. `cpuprof` writes no files:
 each application thread logs, about once a second, how much CPU time it
 spent inside the driver and in which entry points. It wraps the device's
-entry points, so it adds a little time of its own to every call.
+entry points, so it adds a little time of its own to every call. With
+`timing`, the vertex/tiler stream's internal dispatches (the tessellator's
+passes) are timed too.
 
 ## Rules
 

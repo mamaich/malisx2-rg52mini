@@ -108,6 +108,13 @@ struct mali_graphics_sysvals {
        * Draw descriptor's offset_start. It fills padding, so the other
        * words keep their offsets. */
       int32_t raw_vertex_offset;
+      /* The viewport the draw is drawn into on this pass, for a pipeline
+       * whose vertex shader writes gl_ViewportIndex (mali_shader.c,
+       * "Viewport index"). */
+      uint32_t viewport_pass;
+      /* The last vertex provokes (VK_EXT_provoking_vertex), for a geometry
+       * shader's rasterization shader. */
+      uint32_t provoking_last;
    } vs;
    union {
       struct {
@@ -131,6 +138,13 @@ struct mali_graphics_sysvals {
     * direct draw). */
    uint32_t draw_id;
    uint32_t _pad_draw_id;
+   /* Geometry shaders (mali_gs.c): the draw's libpoly parameter blocks
+    * (struct poly_vertex_params, poly_geometry_params, poly_tess_params). */
+   struct {
+      mali_aligned_u64 vertex_params;
+      mali_aligned_u64 geometry_params;
+      mali_aligned_u64 tess_params;
+   } poly;
 } __attribute__((aligned(8)));
 
 static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==
@@ -262,6 +276,10 @@ struct mali_shader_fau {
    uint32_t ubo_push_start;
    uint32_t ubo_push_count;
    struct mali_ubo_push_word ubo_push[MALI_MAX_UBO_PUSH_FAUS];
+   /* v9 and later: the dynamic offsets of the dynamic buffer copies in
+    * desc.dyn_off_mask, as 32-bit values in that order from FAU word
+    * dyn_off_start (after the pushed uniform-buffer words). */
+   uint32_t dyn_off_start;
 };
 
 /* Writes the shader's constant FAU words at out[0 .. const_count). */
@@ -282,8 +300,10 @@ mali_shader_fau_consts(const struct mali_shader_fau *fau, uint64_t *out)
  *                          attribute descriptor per input slot (written
  *                          only if needs_varying_descs); compute: none
  *   prefix                 a dummy sampler (texel fetches name one)
- *   prefix + 1 + i         copy of dynamic buffer map[i], with the dynamic
- *                          offset applied, for i < dyn_bufs.count
+ *   prefix + 1 + i         copy of dynamic buffer map[i], for i <
+ *                          dyn_bufs.count: with the dynamic offset applied,
+ *                          or, for the uniform buffers in dyn_unbaked_mask,
+ *                          from the bound offset to the end of the buffer
  *
  * map[i] is MALI_COPY_DESC_HANDLE(set, dynamic buffer index in the set):
  * the index in the low 28 bits, the set above them.
@@ -303,6 +323,22 @@ struct mali_shader_desc_info {
       uint32_t map[MALI_MAX_DYNAMIC_BUFFERS];
       uint32_t count;
    } dyn_bufs;
+   /* Bits over the dyn_bufs entries (v9 and later; zero on v7):
+    *  - dyn_ubo_mask: the entry is a dynamic uniform buffer;
+    *  - dyn_unbaked_mask: the entry's table slot is packed without the
+    *    dynamic offset (mali_descriptor_set_pack_dyn_buf_base), so a
+    *    rebind that only changes that offset leaves the table as it is.
+    *    Every load through it adds the offset from FAU (dyn_off_mask) or
+    *    was replaced by pushed FAU words; set only for uniform buffers;
+    *  - dyn_off_mask: the shader reads the entry's dynamic offset from FAU
+    *    (fau.dyn_off_start);
+    *  - dyn_fau_mask: the FAU block depends on the entry's dynamic offset
+    *    (dyn_off_mask and the entries of pushed words), so a change of
+    *    that offset rebuilds the block. */
+   uint32_t dyn_ubo_mask;
+   uint32_t dyn_unbaked_mask;
+   uint32_t dyn_off_mask;
+   uint32_t dyn_fau_mask;
    /* Fragment shaders: the shader loads some varyings with LD_VAR, which
     * reads the attribute descriptors at the start of table 0. */
    bool needs_varying_descs;
@@ -349,7 +385,7 @@ enum mali_v7_desc_table {
  * each of VARYING_SLOT_CLIP_DIST0 and 1 (mali_shader.c, "Clip
  * distances"). */
 #define MALI_V7_MAX_CLIP_DISTANCES 8
-/* The same on v11 (mali_shader.c, "Clip distances"). */
+/* The same on v9 and later (mali_shader.c, "Clip distances"). */
 #define MALI_V11_MAX_CLIP_DISTANCES 8
 
 struct mali_v7_shader_desc {
@@ -418,6 +454,14 @@ struct mali_shader {
       struct {
          uint32_t local_size[3];
       } cs;
+      struct {
+         /* gl_ClipDistance elements; the gl_CullDistance ones follow them
+          * in the CLIP_DIST slots (vk_nir merges the two arrays). */
+         uint32_t clip_distances;
+         /* It writes gl_ViewportIndex: the draw runs once per viewport
+          * (mali_cmd_draw.c). */
+         uint32_t viewport_index;
+      } vs;
       struct {
          /* Bit i: input attachment i (index + 1 for InputAttachmentIndex
           * i; bit 0 for one without) is read. */
@@ -493,6 +537,59 @@ MALI_PER_ARCH_DECL(const struct nir_shader_compiler_options *, shader_nir_option
 MALI_PER_ARCH_DECL(struct spirv_to_nir_options, shader_spirv_options,
                    (const struct vk_pipeline_robustness_state *rs));
 
+#if MALI_WITH_POLY
+#include "poly/nir/poly_nir.h"
+
+/*
+ * A geometry shader, as libpoly runs it (mali_shader.c, "Geometry
+ * shaders"): the vertex shader as a compute shader writing its outputs to
+ * memory, the geometry shader as one writing the index buffer of what it
+ * emits (and a count shader before it when the counts are not static),
+ * and the rasterization vertex shader the draw runs, which runs the
+ * geometry shader again for each vertex it emits. The last three share
+ * one resource table, the geometry shader's.
+ */
+struct mali_gs_shaders {
+   struct mali_shader *sw_vs;
+   struct mali_shader *main;
+   struct mali_shader *count;   /* NULL: the counts are static */
+   struct mali_shader *rast;
+   struct poly_gs_info info;
+   uint64_t vs_outputs;         /* VARYING_BIT_* the vertex shader stores */
+   /* The geometry shader drawn by the rasterization shader alone
+    * (mali_shader.c fused_gs_rast): vertices per input primitive, 0 if
+    * not, and the list primitive drawn. */
+   uint32_t fused_slots;
+   uint32_t fused_prim;
+};
+
+/*
+ * Tessellation, as libpoly runs it (mali_shader.c, "Tessellation"): the
+ * vertex shader as for a geometry shader, the control shader as a compute
+ * shader writing its patch's outputs to memory, and the evaluation shader
+ * as the vertex shader of the draw of the tessellator's output.
+ */
+struct mali_tess_shaders {
+   struct mali_shader *sw_vs;
+   struct mali_shader *tcs;
+   struct mali_shader *tes;
+   uint64_t vs_outputs;
+   /* The control shader's outputs (poly_tess_params). */
+   uint64_t tcs_per_vertex_outputs;
+   uint32_t tcs_output_patch_size;
+   uint32_t tcs_patch_outputs;
+   uint32_t tcs_output_stride;    /* bytes per patch */
+   /* The evaluation shader's layout (enum tess_primitive_mode,
+    * gl_tess_spacing). */
+   uint8_t mode, spacing;
+   bool ccw, points;
+   /* The control shader writes constant tessellation levels: these, outer
+    * 0..3 then inner 0..1 (mali_tess_pattern.h). */
+   bool const_levels;
+   float levels[6];
+};
+#endif
+
 struct mali_shader_compile_info {
    /* Consumed (freed) by mali_shader_compile whatever the result. */
    nir_shader *nir;
@@ -500,8 +597,11 @@ struct mali_shader_compile_info {
    const struct vk_pipeline_layout *layout;
    /* Graphics state (NULL for compute). */
    const struct vk_graphics_pipeline_state *state;
-   /* Fragment: the vertex shader's varying layout, if known. */
+   /* Fragment: the vertex shader's varying layout, if known, and how many
+    * of its CLIP_DIST components are clip distances (the rest are cull
+    * distances, mali_shader.c "Clip distances"). */
    const struct pan_varying_layout *vs_varying_layout;
+   uint32_t vs_clip_distances;
    /* An internal fragment shader (mali_cmd_meta_gfx.c) whose draw forces
     * early depth/stencil and pixel kill unless it writes depth or
     * stencil: it gets no ATEST in that case, as panvk's frame shaders. */
@@ -535,6 +635,23 @@ MALI_PER_ARCH_DECL(void, shader_preprocess, (struct mali_device *dev, nir_shader
 MALI_PER_ARCH_DECL(VkResult, shader_compile,
                    (struct mali_device *dev, const struct mali_shader_compile_info *info,
                     const blake3_hash key, struct mali_shader **out));
+
+#if MALI_WITH_POLY
+/* Command-stream frontend only. Consumes both NIRs. */
+MALI_PER_CSF_ARCH_DECL(VkResult, shader_compile_gs,
+                       (struct mali_device *dev, const struct mali_shader_compile_info *vs,
+                        const struct mali_shader_compile_info *gs, const blake3_hash key,
+                        struct mali_gs_shaders *out));
+MALI_PER_CSF_ARCH_DECL(void, gs_shaders_unref,
+                       (struct mali_device *dev, struct mali_gs_shaders *gs));
+MALI_PER_CSF_ARCH_DECL(VkResult, shader_compile_tess,
+                       (struct mali_device *dev, const struct mali_shader_compile_info *vs,
+                        const struct mali_shader_compile_info *tcs,
+                        const struct mali_shader_compile_info *tes, const blake3_hash key,
+                        struct mali_tess_shaders *out));
+MALI_PER_CSF_ARCH_DECL(void, tess_shaders_unref,
+                       (struct mali_device *dev, struct mali_tess_shaders *t));
+#endif
 
 /* Driver-side NIR lowering entry points (mali_nir_*.c). */
 void mali_nir_lower_descriptors(nir_shader *nir,

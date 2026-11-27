@@ -206,6 +206,9 @@ write_slot(const struct mali_descriptor_set *set, uint32_t binding, uint32_t ele
    set_store(set, slot_ptr(set, binding, elem, sub), desc, MALI_DESCRIPTOR_SIZE);
 }
 
+/* A null image view or sampler. On v9+ a Null descriptor, which the
+ * hardware reads as zero and the shader's size queries test for
+ * (nullDescriptor, mali_physical_device.c null_descriptor_for_arch). */
 static void
 write_null(const struct mali_descriptor_set *set, uint32_t binding, uint32_t elem,
            enum mali_subdesc sub)
@@ -216,8 +219,8 @@ write_null(const struct mali_descriptor_set *set, uint32_t binding, uint32_t ele
    write_slot(set, binding, elem, sub, &null_desc);
 #else
    /* No Null descriptor on Bifrost (panvk_v7 writes none either): the slot
-    * is zeroed. Reading through it is not robust, and nullDescriptor is
-    * not exposed. */
+    * is zeroed. Reading through it is not robust, and v7 does not offer
+    * nullDescriptor. */
    const uint8_t null_desc[MALI_DESCRIPTOR_SIZE] = {0};
    write_slot(set, binding, elem, sub, null_desc);
 #endif
@@ -311,15 +314,25 @@ write_buffer(const struct mali_descriptor_set *set, const VkDescriptorBufferInfo
              uint32_t binding, uint32_t elem, VkDescriptorType type)
 {
    VK_FROM_HANDLE(mali_buffer, buffer, info->buffer);
-   if (!buffer) {
+   const bool ssbo = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   struct mali_hw_desc desc;
+
+   if (buffer) {
+      pack_buffer(mali_buffer_gpu_va(buffer, info->offset),
+                  vk_buffer_range(&buffer->vk, info->offset, info->range), ssbo, &desc);
+   } else {
+#if PAN_ARCH >= 9
+      /* A null buffer is what a null dynamic buffer becomes at draw time
+       * (write_dynamic_buffer): no bytes at the memory sink. Loads are out
+       * of bounds and read zero, the size query reads 0, and stores and
+       * atomics (global accesses at the address plus the offset) land in
+       * the sink. */
+      pack_buffer(MALI_NULL_BUFFER_ADDR, 0, ssbo, &desc);
+#else
       write_null(set, binding, elem, MALI_SUBDESC_NONE);
       return;
+#endif
    }
-
-   struct mali_hw_desc desc;
-   pack_buffer(mali_buffer_gpu_va(buffer, info->offset),
-               vk_buffer_range(&buffer->vk, info->offset, info->range),
-               type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &desc);
    write_slot(set, binding, elem, MALI_SUBDESC_NONE, &desc);
 }
 
@@ -350,11 +363,13 @@ write_dynamic_buffer(struct mali_descriptor_set *set, const VkDescriptorBufferIn
    if (buffer) {
       set->dyn_bufs[idx].addr = mali_buffer_gpu_va(buffer, info->offset);
       set->dyn_bufs[idx].range = vk_buffer_range(&buffer->vk, info->offset, info->range);
+      set->dyn_bufs[idx].room = vk_buffer_range(&buffer->vk, info->offset, VK_WHOLE_SIZE);
       set->dyn_bufs[idx].cpu =
          set->dyn_bufs[idx].addr ? host_written_buffer_cpu(buffer, info->offset) : NULL;
    } else {
       set->dyn_bufs[idx].addr = MALI_NULL_BUFFER_ADDR;
       set->dyn_bufs[idx].range = 0;
+      set->dyn_bufs[idx].room = 0;
       set->dyn_bufs[idx].cpu = NULL;
    }
 }
@@ -364,10 +379,27 @@ write_buffer_view(const struct mali_descriptor_set *set, VkBufferView _view,
                   uint32_t binding, uint32_t elem)
 {
    VK_FROM_HANDLE(mali_buffer_view, view, _view);
-   if (view)
+   if (view) {
       write_slot(set, binding, elem, MALI_SUBDESC_NONE, &view->desc);
-   else
-      write_null(set, binding, elem, MALI_SUBDESC_NONE);
+      return;
+   }
+#if PAN_ARCH >= 9
+   /* A null view: a Structure Buffer of no bytes at the memory sink, as
+    * write_buffer's null buffer. The stride is 1 because the size query
+    * divides the size by it (pan_nir_load_va_buf_size_el); the conversion
+    * word stays zero, which the shader reads as constant zero
+    * (pan_nir_load_va_buf_cvt). */
+   struct mali_buffer_packed desc;
+   pan_pack(&desc, BUFFER, cfg) {
+      cfg.buffer_type = MALI_BUFFER_TYPE_STRUCTURE;
+      cfg.address = MALI_NULL_BUFFER_ADDR;
+      cfg.size = 0;
+      cfg.stride = 1;
+   }
+   write_slot(set, binding, elem, MALI_SUBDESC_NONE, &desc);
+#else
+   write_null(set, binding, elem, MALI_SUBDESC_NONE);
+#endif
 }
 
 /* Inline uniform block bytes start in the binding's second slot; the first
@@ -381,12 +413,17 @@ iub_data(const struct mali_descriptor_set *set, uint32_t binding)
 static void
 init_iub(const struct mali_descriptor_set *set, uint32_t binding)
 {
-   const struct mali_descriptor_set_binding_layout *bl = &set->layout->bindings[binding];
+   const struct mali_descriptor_set_layout *layout = set->layout;
+   const struct mali_descriptor_set_binding_layout *bl = &layout->bindings[binding];
    const uint32_t first = mali_desc_index(bl, 0, MALI_SUBDESC_NONE);
+   /* A variable-count block has the bytes the set was allocated with. */
+   const uint32_t slots = layout->has_variable_count && binding == layout->variable_binding ?
+                             mali_iub_desc_count(set->variable_count) :
+                             bl->desc_count;
    struct mali_hw_desc desc;
 
    pack_buffer(set->gpu + (uint64_t)(first + 1) * MALI_DESCRIPTOR_SIZE,
-               (uint64_t)(bl->desc_count - 1) * MALI_DESCRIPTOR_SIZE, false, &desc);
+               (uint64_t)(slots - 1) * MALI_DESCRIPTOR_SIZE, false, &desc);
    write_slot(set, binding, 0, MALI_SUBDESC_NONE, &desc);
 }
 
@@ -607,7 +644,7 @@ set_type_counts(const struct mali_descriptor_set_layout *layout, uint32_t variab
       return layout->type_counts;
    const struct mali_descriptor_set_binding_layout *b = &layout->bindings[layout->variable_binding];
    memcpy(scratch, layout->type_counts, sizeof(layout->type_counts));
-   scratch[mali_desc_type_index(b->type)] -= b->desc_count - variable_count;
+   scratch[mali_desc_type_index(b->type)] -= mali_desc_variable_max(b) - variable_count;
    return scratch;
 }
 
@@ -926,7 +963,7 @@ MALI_PER_ARCH(AllocateDescriptorSets)(VkDevice _device, const VkDescriptorSetAll
          /* The specification keeps it within the binding's size; a larger
           * value would run past the set's memory, so it is cut. */
          variable_count = MIN2(var_counts->pDescriptorCounts[i],
-                               layout->bindings[layout->variable_binding].desc_count);
+                               mali_desc_variable_max(&layout->bindings[layout->variable_binding]));
       }
       result = pool_alloc_set(dev, pool, layout, variable_count, &set);
       if (result != VK_SUCCESS)
@@ -997,6 +1034,15 @@ MALI_PER_ARCH(descriptor_set_pack_dyn_buf)(const struct mali_descriptor_set *set
    assert(idx < set->layout->dyn_buf_count);
    pack_buffer(set->dyn_bufs[idx].addr + dynamic_offset, set->dyn_bufs[idx].range,
                set->layout->dyn_ssbos & BITFIELD_BIT(idx), out);
+}
+
+void
+MALI_PER_ARCH(descriptor_set_pack_dyn_buf_base)(const struct mali_descriptor_set *set, uint32_t idx,
+                                                void *out)
+{
+   assert(idx < set->layout->dyn_buf_count);
+   assert(!(set->layout->dyn_ssbos & BITFIELD_BIT(idx)));
+   pack_buffer(set->dyn_bufs[idx].addr, set->dyn_bufs[idx].room, false, out);
 }
 #endif
 

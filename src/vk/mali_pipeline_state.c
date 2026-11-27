@@ -459,7 +459,14 @@ pack_blend(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
       rt->eq = eq;
 
       rt->srgb = util_format_is_srgb(pfmt);
-      rt->load_destination = reads_dest(&eq);
+      /* A logic op other than these four combines with the destination,
+       * which then must not be killed early (the forward pixel kill and
+       * primitive reorder tests below). */
+      const bool logicop_reads_dest =
+         out->logicop_enable && out->logicop_func != PIPE_LOGICOP_CLEAR &&
+         out->logicop_func != PIPE_LOGICOP_SET && out->logicop_func != PIPE_LOGICOP_COPY &&
+         out->logicop_func != PIPE_LOGICOP_COPY_INVERTED;
+      rt->load_destination = reads_dest(&eq) || logicop_reads_dest;
       rt->constant_mask = constant_mask(&eq);
       out->any_dest_read |= rt->load_destination;
 
@@ -774,6 +781,47 @@ draw_mode(enum mesa_prim prim)
    }
 }
 
+/*
+ * The primitive the tiler draws: the topology's, or for triangles in
+ * polygon mode point or line (fillModeNonSolid, command-stream frontend)
+ * points or lines. Mali has no such mode: points are the draw's vertices
+ * drawn as a point list, and lines a line list of the triangles' edges
+ * that the draw builds first (mali_cmd_draw.c). Either way the triangles
+ * are not culled by face.
+ */
+static enum mesa_prim
+polygon_prim(enum mesa_prim prim, VkPolygonMode mode)
+{
+#if PAN_ARCH >= 10
+   if (u_reduced_prim(prim) == MESA_PRIM_TRIANGLES) {
+      if (mode == VK_POLYGON_MODE_POINT)
+         return MESA_PRIM_POINTS;
+      if (mode == VK_POLYGON_MODE_LINE)
+         return MESA_PRIM_LINES;
+   }
+#endif
+   return prim;
+}
+
+/* The colour attachments a draw writes through its blend: a target whose
+ * blend is off (no write mask, a disabled colour write, an output the
+ * shader does not write) keeps what is under the fragment. A fragment may
+ * kill the fragments under it only if it overwrites every target (Mesa's
+ * pan_allow_forward_pixel_to_kill takes the blend's enabled mask the same
+ * way): a depth-only draw, with every colour write masked, would otherwise
+ * remove the colour of the fragments it hides, depending on which of them
+ * were still in flight. */
+static uint8_t
+blend_written_mask(const struct mali_gfx_baked *out)
+{
+   uint8_t mask = 0;
+   for (uint32_t i = 0; i < out->rt_count && i < MALI_MAX_RTS; i++) {
+      if (out->blend[i].mode != MALI_BLEND_RT_OFF)
+         mask |= BITFIELD_BIT(i);
+   }
+   return mask;
+}
+
 static void
 pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
 {
@@ -786,7 +834,10 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
    const uint8_t rt_mask = in->rp->attachments & MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
    bool modifies_coverage = false;
 
-   const enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+   const enum mesa_prim topology = in->has_gs     ? in->gs_prim
+                                   : in->has_tess ? in->tess_prim
+                                                  : vk_topology_to_mesa(dyn->ia.primitive_topology);
+   const enum mesa_prim prim = polygon_prim(topology, rs->polygon_mode);
    const enum mesa_prim reduced = u_reduced_prim(prim);
    bool msaa = dyn->ms.rasterization_samples > 1;
    /* Bresenham lines are rasterized at pixel centres. */
@@ -850,7 +901,8 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
                (dyn->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT) && out->rt_read;
 
             cfg.allow_forward_pixel_to_kill =
-               fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
+               fs->info.fs.can_fpk &&
+               !(rt_mask & ~(out->rt_written & blend_written_mask(out))) &&
                !(out->rt_read & out->rt_written) && !a2c && !out->any_dest_read &&
                !roa_color;
             cfg.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
@@ -887,6 +939,17 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
 
          cfg.aligned_line_ends = rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
          cfg.front_face_ccw = rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+#if MALI_WITH_POLY && PAN_ARCH >= 10
+         /* libpoly's tessellator emits its triangles in one winding whatever
+          * the evaluation shader's vertex order (it does not read
+          * poly_tess_params.ccw), so the front face follows the vertex order
+          * and the domain origin here instead, as on Asahi
+          * (hk_cmd_draw.c): each turns the triangles over. Tessellation
+          * never comes with a geometry shader here (mali_pipeline.c). */
+         if (in->has_tess)
+            cfg.front_face_ccw ^=
+               in->tess_ccw ^ (in->dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
+#endif
          /* Face culling is for polygons only. */
          const bool polygon = reduced == MESA_PRIM_TRIANGLES;
          cfg.cull_front_face = polygon && (rs->cull_mode & VK_CULL_MODE_FRONT_BIT);
@@ -1009,7 +1072,7 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
          vk_rasterization_state_depth_clip_enable(rs);
       cfg.secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
 #if PAN_ARCH >= 9
-      cfg.primitive_restart = dyn->ia.primitive_restart_enable;
+      cfg.primitive_restart = dyn->ia.primitive_restart_enable || in->has_gs;
 #else
       /* An enum on v7: the implicit restart index of the index type
        * (panvk_emit_tiler_primitive). */
@@ -1094,7 +1157,7 @@ pack_rsd(const struct mali_gfx_pack_input *in, const struct mali_gfx_baked *out,
                                 (out->rt_read || !in->fpk_under_roa);
 
          cfg.properties.allow_forward_pixel_to_kill =
-            fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
+            fs->info.fs.can_fpk && !(rt_mask & ~(out->rt_written & blend_written_mask(out))) &&
             !(out->rt_read & out->rt_written) && !a2c && !out->any_dest_read && !roa_color;
          /* The hardware does the early ZS check for FPK on v7 (panvk). */
          cfg.properties.allow_forward_pixel_to_be_killed = !fs->info.writes_global;

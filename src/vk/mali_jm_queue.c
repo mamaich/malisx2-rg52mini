@@ -527,8 +527,14 @@ flush(struct mali_device *dev)
    memset(b->slot_last, 0, sizeof(b->slot_last));
    if (r != MALI_KBASE_SUCCESS) {
       /* Some atoms of the call may be in the kernel and some not; there
-       * is no way back from that. */
-      jm_set_fault(jd, "JOB_SUBMIT failed: %s", mali_kbase_result_str(r));
+       * is no way back from that. The device-lost line is logged at
+       * error level, so it carries the errno and the stride itself. */
+      const struct mali_kbase *kb = jd->kb;
+      jm_set_fault(jd, "JOB_SUBMIT failed: %s (%s; stride %u, kernel UK %u.%u)",
+                   mali_kbase_result_str(r),
+                   r == MALI_KBASE_ERROR_INVALID_ARGUMENT ? "no kernel call"
+                                                          : strerror(kb->jm_submit_errno),
+                   kb->jm_atom_stride, kb->uk_major, kb->uk_minor);
       return VK_ERROR_DEVICE_LOST;
    }
    return VK_SUCCESS;
@@ -1535,7 +1541,7 @@ MALI_PER_ARCH(device_init)(struct mali_device *dev)
    dev->v7_afbc_textures =
       knob_uint("MALISX2_V7_AFBC_TEX", "debug.malisx2.v7_afbc_tex", 0, 1, 1);
    dev->v7_afbc_depth =
-      knob_uint("MALISX2_V7_AFBC_DEPTH", "debug.malisx2.v7_afbc_depth", 0, 1, 1);
+      knob_uint("MALISX2_V7_AFBC_DEPTH", "debug.malisx2.v7_afbc_depth", 0, 2, 1);
    dev->v7_afbc_levels =
       knob_uint("MALISX2_V7_AFBC_LEVELS", "debug.malisx2.v7_afbc_levels", 0, 1, 0);
    dev->v7_afbc_fmts =

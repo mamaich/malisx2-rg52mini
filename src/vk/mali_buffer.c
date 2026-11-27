@@ -84,6 +84,16 @@ mali_GetBufferMemoryRequirements2(VkDevice _device,
    buffer_requirements(buf->vk.size, pMemoryRequirements);
 }
 
+/* VK_KHR_maintenance4: a buffer's requirements depend on its size alone,
+ * so they are known before the buffer exists. */
+VKAPI_ATTR void VKAPI_CALL
+mali_GetDeviceBufferMemoryRequirements(VkDevice _device,
+                                       const VkDeviceBufferMemoryRequirements *pInfo,
+                                       VkMemoryRequirements2 *pMemoryRequirements)
+{
+   buffer_requirements(pInfo->pCreateInfo->size, pMemoryRequirements);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
                        const VkBindBufferMemoryInfo *pBindInfos)
@@ -102,4 +112,19 @@ mali_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
          *status->pResult = VK_SUCCESS;
    }
    return VK_SUCCESS;
+}
+
+/* No capture and replay (bufferDeviceAddressCaptureReplay is off): there
+ * is no address to replay, so the opaque capture addresses are 0. */
+VKAPI_ATTR uint64_t VKAPI_CALL
+mali_GetBufferOpaqueCaptureAddress(VkDevice _device, const VkBufferDeviceAddressInfo *pInfo)
+{
+   return 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+mali_GetDeviceMemoryOpaqueCaptureAddress(VkDevice _device,
+                                         const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
+{
+   return 0;
 }
