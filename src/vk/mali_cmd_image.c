@@ -238,19 +238,6 @@ uint_format(unsigned bytes)
    }
 }
 
-#if PAN_ARCH < 9
-/* MALISX2_V7_AFBC_DEPTH=2: an AFBC D32 plane is copied as upstream does it,
- * read as a depth texture (copy format R32F) and written as the copy pass's
- * depth target (z_op COPY). 1: as the RGBA8 blocks the 32-bit compression
- * mode stores, read and written through a colour target. */
-static bool
-v7_z32_copy_as_depth(const struct mali_image *img)
-{
-   const struct mali_device *dev = container_of(img->vk.base.device, struct mali_device, vk);
-   return dev->v7_afbc_depth == 2;
-}
-#endif
-
 /* How a copy reads a plane through the texture unit: its block as uint;
  * stencil as stencil (the stencil preload reads it the same way). */
 static enum pipe_format
@@ -261,12 +248,10 @@ copy_read_format(const struct mali_image *img, unsigned plane)
    /* v7 decompresses by the texture's format: an AFBC plane is read in its
     * own (linear) format and converted to bits in the shader. */
    if (mali_image_is_afbc(img)) {
-      /* D32 and B8G8R8A8 planes hold R8G8B8A8 blocks, B5G6R5 ones R5G6B5
-       * blocks (v7_copy_fmt); read that way, the bits come in their
-       * stored order. A D32 plane copied as depth (v7_z32_copy_as_depth)
-       * is read as the depth texture it is. */
-      if ((f == PIPE_FORMAT_Z32_FLOAT && !v7_z32_copy_as_depth(img)) ||
-          util_format_linear(f) == PIPE_FORMAT_B8G8R8A8_UNORM)
+      /* B8G8R8A8 planes hold R8G8B8A8 blocks, B5G6R5 ones R5G6B5 blocks
+       * (v7_copy_fmt); read that way, the bits come in their stored
+       * order. A D32 plane is read as the depth texture it is. */
+      if (util_format_linear(f) == PIPE_FORMAT_B8G8R8A8_UNORM)
          return PIPE_FORMAT_R8G8B8A8_UNORM;
       if (f == PIPE_FORMAT_B5G6R5_UNORM)
          return PIPE_FORMAT_R5G6B5_UNORM;
@@ -288,11 +273,7 @@ v7_copy_fmt(const struct mali_image *img, unsigned plane)
    case PIPE_FORMAT_R8_UNORM: return MALI_META_COPY_FMT_R8;
    case PIPE_FORMAT_R8G8_UNORM: return MALI_META_COPY_FMT_R8G8;
    case PIPE_FORMAT_R8G8B8A8_UNORM: return MALI_META_COPY_FMT_R8G8B8A8;
-   /* A D32 plane compresses with the 32-bit colour mode (pan_afbc.h), so
-    * its blocks copy as RGBA8 (mali_image.c v7_afbc_depth), or as R32F
-    * when it is copied as depth (v7_z32_copy_as_depth). */
-   case PIPE_FORMAT_Z32_FLOAT:
-      return v7_z32_copy_as_depth(img) ? MALI_META_COPY_FMT_R32F : MALI_META_COPY_FMT_R8G8B8A8;
+   case PIPE_FORMAT_Z32_FLOAT: return MALI_META_COPY_FMT_R32F;
    /* The BGR orders (MALISX2_V7_AFBC_FMT): a render pass stores blue in
     * the block's first component, and a copy moves the bits as they are,
     * in the RGB twin. */
@@ -394,15 +375,11 @@ copy_to_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsigned
    key.rt_type[0] = MALI_META_FS_UINT;
 #if PAN_ARCH < 9
    /* v7: an AFBC target and source in their own formats, the bits
-    * converted in the shader (mali_meta_copy_fmt). A D32 plane is
-    * either written as the RGBA8 blocks it holds through a colour target,
-    * or, copied as depth (v7_z32_copy_as_depth), compressed by the depth
-    * writeback as the pass's depth target. */
-   const bool z32 = img->planes[plane].format == PIPE_FORMAT_Z32_FLOAT;
-   const bool depth = z32 && v7_z32_copy_as_depth(img);
-   const enum pipe_format target_format = z32 && !depth
-                                             ? PIPE_FORMAT_R8G8B8A8_UNORM
-                                             : util_format_linear(img->planes[plane].format);
+    * converted in the shader (mali_meta_copy_fmt). A depth plane is
+    * compressed by the depth writeback, so it is written as the pass's
+    * depth target, not as a colour target. */
+   const enum pipe_format target_format = util_format_linear(img->planes[plane].format);
+   const bool depth = util_format_is_depth_or_stencil(target_format);
    key.rt_type[0] = MALI_META_FS_FLOAT;
    key.copy_dst_fmt = v7_copy_fmt(img, plane);
    if (src->img)

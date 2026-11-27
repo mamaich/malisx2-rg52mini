@@ -476,10 +476,8 @@ struct mali_device {
     * MALISX2_V7_AFBC_TEX=0 turns it off. */
    bool v7_afbc_textures;
    /* v7: D32 depth attachments are AFBC (mali_image.c v7_can_use_afbc;
-    * MALISX2_V7_AFBC_DEPTH=0 keeps them uncompressed). 1 copies them as
-    * RGBA8 blocks through a colour target, 2 as depth, as upstream does
-    * (mali_cmd_image.c v7_z32_copy_as_depth). */
-   uint8_t v7_afbc_depth;
+    * MALISX2_V7_AFBC_DEPTH=0 keeps them uncompressed). */
+   bool v7_afbc_depth;
    /* v7: AFBC also for images with mip levels or array layers
     * (v7_can_use_afbc; MALISX2_V7_AFBC_LEVELS=1, off by default). */
    bool v7_afbc_levels;

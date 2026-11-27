@@ -1541,7 +1541,7 @@ MALI_PER_ARCH(device_init)(struct mali_device *dev)
    dev->v7_afbc_textures =
       knob_uint("MALISX2_V7_AFBC_TEX", "debug.malisx2.v7_afbc_tex", 0, 1, 1);
    dev->v7_afbc_depth =
-      knob_uint("MALISX2_V7_AFBC_DEPTH", "debug.malisx2.v7_afbc_depth", 0, 2, 1);
+      knob_uint("MALISX2_V7_AFBC_DEPTH", "debug.malisx2.v7_afbc_depth", 0, 1, 1);
    dev->v7_afbc_levels =
       knob_uint("MALISX2_V7_AFBC_LEVELS", "debug.malisx2.v7_afbc_levels", 0, 1, 0);
    dev->v7_afbc_fmts =
