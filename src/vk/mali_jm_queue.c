@@ -1643,6 +1643,7 @@ MALI_PER_ARCH(device_init)(struct mali_device *dev)
 #if PAN_ARCH < 9
    jd->gpu_index_range =
       knob_uint("MALISX2_V7_GPU_INDEX_RANGE", "debug.malisx2.v7_gpu_index_range", 0, 1, 1);
+   jd->img_cpu = knob_uint("MALISX2_V7_IMG_CPU", "debug.malisx2.v7_img_cpu", 0, 1, 1);
 #endif
    dev->jm_hierarchy_mask =
       knob_uint("MALISX2_JM_HIER_MASK", "debug.malisx2.jm_hier_mask", 0, 255, 0);

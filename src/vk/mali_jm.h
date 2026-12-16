@@ -343,6 +343,7 @@ struct mali_v7_desc_tables {
     * dummy Sampler for a shader with textures and no sampler). */
    uint64_t tables[MALI_V7_DESC_TABLE_COUNT];
    uint64_t img_attribs;                      /* the images' Attribute descriptors */
+   void *img_attribs_cpu;                     /* ... their mapping */
    uint64_t dyn_ssbos;                        /* the dynamic storage buffer table */
    uint64_t sets[MALI_MAX_SETS];              /* the bound sets' memory, 0 when unbound */
    uint32_t set_desc_counts[MALI_MAX_SETS];   /* their slot counts */
@@ -1437,6 +1438,9 @@ struct mali_jm_device {
    /* v7: the index ranges of draws drawn as one Indexed Vertex job are
     * found on the GPU (MALISX2_V7_GPU_INDEX_RANGE=0: on the CPU). */
    bool gpu_index_range;
+   /* v7: image tables (storage images, texel buffers) filled on the CPU
+    * like the other tables (MALISX2_V7_IMG_CPU=0: by the copy job). */
+   bool img_cpu;
    /* How many of mali_device::free_slabs are 1 MiB slabs for large blocks
     * (mali_jm_cmd_buffer.c); under mali_device::slab_lock. */
    unsigned free_big_slabs;

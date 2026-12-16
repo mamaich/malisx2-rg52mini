@@ -22,10 +22,11 @@
  *  - mali_v7_desc_copy fills the entries that come from the sets (uniform
  *    buffers, textures, samplers, images and texel buffers, in the order of
  *    the shader's copy map). Usually on the CPU, as the command is
- *    recorded, from the sets' host copies (desc_fill_cpu). Otherwise with
- *    one small Compute job in the same chain, as panvk does: for a set
- *    laid out for update after bind, whose entries must be those of the
- *    moment the command buffer executes, and for the image table. The job
+ *    recorded, from the sets' host copies (desc_fill_cpu), the image table
+ *    too (img_fill_cpu; MALISX2_V7_IMG_CPU=0: not). Otherwise with one
+ *    small Compute job in the same chain, as panvk does: for a set laid
+ *    out for update after bind, whose entries must be those of the moment
+ *    the command buffer executes. The job
  *    that reads the tables depends on that job: the Vertex job on the
  *    vertex shader's, the dispatch on the compute shader's. A fragment
  *    shader's tables are read by the fragment job, which starts only once
@@ -285,7 +286,7 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
     * executes, so only a copy job sees what is written after the bind. A
     * bound set the map does not read, a direct set nothing else copies
     * from included, does not matter. */
-   out->cpu_fill = !v7->count[MALI_V7_DESC_TABLE_IMG];
+   out->cpu_fill = cmd->dev->jm->img_cpu || !v7->count[MALI_V7_DESC_TABLE_IMG];
    for (unsigned i = 0; i < MALI_MAX_SETS; i++) {
       const struct mali_descriptor_set *set = desc ? desc->sets[i] : NULL;
       out->sets[i] = set ? set->gpu : 0;
@@ -324,6 +325,7 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
          if (!a.cpu)
             return false;
          out->img_attribs = a.gpu;
+         out->img_attribs_cpu = a.cpu;
       }
    }
 
@@ -995,18 +997,71 @@ mali_v7_desc_finish(struct mali_device *dev)
  * (storage images, texel buffers), whose entries the copy rewrites, keeps
  * the job.
  */
+/*
+ * The image table on the CPU: set_to_table_img_copy's rewrite of each
+ * slot. A texel buffer's Attribute takes the slot's format word with the
+ * entry's Buffer index, and its Attribute Buffer the slot's first half with
+ * the stride word masked; an image's Attribute is the Buffer index with the
+ * format from the stride word, and its pair the whole slot, the stride word
+ * masked. A slot past a set's end, or of a set that is not bound, gives
+ * zeros.
+ */
 static void
-desc_fill_cpu(const struct mali_shader *s, const struct mali_v7_desc_tables *t)
+img_fill_cpu(const struct mali_shader *s, const struct mali_v7_desc_tables *t, uint32_t first,
+             uint32_t attrib_buf_idx_offset)
+{
+   const uint32_t n = s->v7.count[MALI_V7_DESC_TABLE_IMG];
+   uint8_t *bufs = t->tables_cpu[MALI_V7_DESC_TABLE_IMG];
+   uint8_t *attribs = t->img_attribs_cpu;
+   STATIC_ASSERT(2 * MALI_ATTRIBUTE_BUFFER_LENGTH == MALI_DESCRIPTOR_SIZE);
+   STATIC_ASSERT(MALI_ATTRIBUTE_LENGTH == 8);
+   for (uint32_t i = 0; i < n; i++) {
+      const uint32_t h = s->v7.map[first + i];
+      const uint32_t set = MALI_COPY_DESC_HANDLE_SET(h);
+      const uint32_t slot = MALI_COPY_DESC_HANDLE_INDEX(h);
+      uint32_t ab[MALI_DESCRIPTOR_SIZE / 4] = {0}, at[2] = {0};
+      if (set < MALI_MAX_SETS && slot < t->set_desc_counts[set] && t->set_host[set]) {
+         uint32_t src[MALI_DESCRIPTOR_SIZE / 4];
+         memcpy(src, (const uint8_t *)t->set_host[set] + (size_t)slot * MALI_DESCRIPTOR_SIZE,
+                sizeof(src));
+         const uint32_t buf_idx = 2 * i + attrib_buf_idx_offset;
+         ab[0] = src[0];
+         ab[1] = src[1];
+         ab[2] = src[2] & SLOT_STRIDE_MASK;
+         ab[3] = src[3];
+         if ((src[0] & SLOT_TYPE_MASK) == MALI_ATTRIBUTE_TYPE_1D) {
+            at[0] = (src[4] & ~SLOT_BUFFER_INDEX_MASK) | buf_idx;
+            at[1] = src[5];
+         } else {
+            at[0] = buf_idx | (src[2] & ~BITFIELD_MASK(SLOT_FORMAT_SHIFT));
+            for (unsigned w = 4; w < 8; w++)
+               ab[w] = src[w];
+         }
+      }
+      memcpy(bufs + (size_t)i * MALI_DESCRIPTOR_SIZE, ab, sizeof(ab));
+      memcpy(attribs + (size_t)i * MALI_ATTRIBUTE_LENGTH, at, sizeof(at));
+   }
+}
+
+static void
+desc_fill_cpu(const struct mali_shader *s, const struct mali_v7_desc_tables *t,
+              uint32_t attrib_buf_idx_offset)
 {
    static const uint8_t zero[MALI_DESCRIPTOR_SIZE];
    uint32_t first = 0;
    for (unsigned tab = 0; tab < MALI_V7_DESC_TABLE_COUNT; tab++) {
       const uint32_t n = s->v7.count[tab];
+      if (tab == MALI_V7_DESC_TABLE_IMG) {
+         if (n)
+            img_fill_cpu(s, t, first, attrib_buf_idx_offset);
+         first += n;
+         continue;
+      }
       const unsigned size = tab == MALI_V7_DESC_TABLE_UBO ? pan_size(UNIFORM_BUFFER)
                             : tab == MALI_V7_DESC_TABLE_TEXTURE ? pan_size(TEXTURE)
                                                                 : pan_size(SAMPLER);
       uint8_t *dst = t->tables_cpu[tab];
-      assert(!n || (dst && tab != MALI_V7_DESC_TABLE_IMG));
+      assert(!n || dst);
       for (uint32_t i = 0; i < n; i++) {
          const uint32_t h = s->v7.map[first + i];
          const uint32_t set = MALI_COPY_DESC_HANDLE_SET(h);
@@ -1029,8 +1084,11 @@ mali_v7_desc_copy(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
    assert(t->shader == s);
    if (!s->v7.map_count)
       return true;
-   if (t->cpu_fill) {
-      desc_fill_cpu(s, t);
+   /* A vertex shader's image table is the draw's (mali_jm_cmd_draw_v7.c),
+    * mapped there too. */
+   if (t->cpu_fill && (!s->v7.count[MALI_V7_DESC_TABLE_IMG] ||
+                       (t->tables_cpu[MALI_V7_DESC_TABLE_IMG] && t->img_attribs_cpu))) {
+      desc_fill_cpu(s, t, attrib_buf_idx_offset);
       cmd->jm.stats.desc_host_copies[s->stage == MESA_SHADER_FRAGMENT]++;
       return true;
    }

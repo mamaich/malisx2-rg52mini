@@ -858,7 +858,9 @@ emit_attributes(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline
       const uint64_t img_bufs = 2ull * num_vbs * pan_size(ATTRIBUTE_BUFFER);
       const uint64_t img_attrs = (uint64_t)MALI_MAX_VS_ATTRIBS * pan_size(ATTRIBUTE);
       vt->tables[MALI_V7_DESC_TABLE_IMG] = bufs.gpu + img_bufs;
+      vt->tables_cpu[MALI_V7_DESC_TABLE_IMG] = (uint8_t *)bufs.cpu + img_bufs;
       vt->img_attribs = attrs.gpu + img_attrs;
+      vt->img_attribs_cpu = (uint8_t *)attrs.cpu + img_attrs;
       dd->vs_img_buf_offset = 2 * num_vbs;
    }
    if (num_attribs)
