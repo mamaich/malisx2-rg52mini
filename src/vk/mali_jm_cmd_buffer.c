@@ -1356,11 +1356,15 @@ MALI_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
     * buffer pending twice at once (SIMULTANEOUS_USE) runs its submissions
     * one after the other: one chain cannot run twice at the same time. */
    cmd->jm.resubmit = !(info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-   /* The draw-job overlap level, once per command buffer (mali_jm.h). */
+   /* The draw-job overlap level, once per command buffer (mali_jm.h), or
+    * the one MALISX2_JM_OVERLAP pins. */
+   const struct mali_jm_device *jd = cmd->dev->jm;
    cmd->jm.overlap_n = 1;
-   if (cmd->dev->jm && cmd->dev->jm->queue)
+   if (jd && jd->overlap_pin < MALI_JM_OVERLAP_LEVELS)
+      cmd->jm.overlap_n = mali_jm_overlap_n[jd->overlap_pin];
+   else if (jd && jd->queue)
       cmd->jm.overlap_n =
-         mali_jm_overlap_n[MIN2(p_atomic_read(&cmd->dev->jm->queue->overlap.level),
+         mali_jm_overlap_n[MIN2(p_atomic_read(&jd->queue->overlap.level),
                                 MALI_JM_OVERLAP_LEVELS - 1)];
 #if PAN_ARCH < 9
    cmd->jm.xvtc_buf = false;

@@ -1385,6 +1385,11 @@ struct mali_jm_device {
     * colour attachment may still kill earlier fragments (pack_rsd_state;
     * MALISX2_V7_FPK_ROA=0 turns it off). */
    bool fpk_under_roa;
+   /* The draw-job overlap level every command buffer takes
+    * (MALISX2_JM_OVERLAP 0 to MALI_JM_OVERLAP_LEVELS - 1), or
+    * MALI_JM_OVERLAP_LEVELS, the default: the controller's (struct
+    * mali_jm_overlap). */
+   uint8_t overlap_pin;
    uint64_t next_serial;
    struct mali_jm_atom_info atoms[256];
    unsigned in_flight;

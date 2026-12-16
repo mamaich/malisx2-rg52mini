@@ -1482,7 +1482,8 @@ submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
          mali_jm_heap_note_submit(jd, q->submit_tiled, q->submit_heap_waits);
          const int64_t now = os_time_get_nano();
          const uint32_t from = q->overlap.level;
-         if (mali_jm_overlap_step(&q->overlap, now, p_atomic_read(&dev->gpu_wait_ns)))
+         if (jd->overlap_pin == MALI_JM_OVERLAP_LEVELS &&
+             mali_jm_overlap_step(&q->overlap, now, p_atomic_read(&dev->gpu_wait_ns)))
             p_atomic_set(&q->overlap.level, q->overlap.level);
          if (unlikely(q->ovl_log))
             overlap_log_submit(dev, q, from, now);
@@ -1616,6 +1617,8 @@ MALI_PER_ARCH(device_init)(struct mali_device *dev)
    jd->free_ids = mali_kbase_jm_atom_ids_free_count(&jd->ids);
    jd->batch_passes = knob_uint("MALISX2_JM_BATCH_PASSES", "debug.malisx2.jm_batch_passes", 1,
                                 MALI_JM_BATCH_PASSES_LIMIT, MALI_JM_BATCH_MAX_PASSES);
+   jd->overlap_pin = knob_uint("MALISX2_JM_OVERLAP", "debug.malisx2.jm_overlap", 0,
+                               MALI_JM_OVERLAP_LEVELS, MALI_JM_OVERLAP_LEVELS);
    jd->heap.count = knob_uint("MALISX2_JM_HEAP_SLOTS", "debug.malisx2.jm_heap_slots", 1,
                               MALI_JM_HEAP_SLOTS_MAX, MALI_JM_HEAP_SLOTS);
    jd->ubo_cpu_copy =
