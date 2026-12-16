@@ -76,16 +76,10 @@ struct mali_meta_fs_entry {
 };
 
 struct mali_meta_gfx {
-#if PAN_ARCH < 9
-   /* v7 reads a texture source, an AFBC plane, only in a copy format, so
-    * copy[] holds the raw sources alone ([0][log2 block bytes]) and the
-    * copies out of AFBC planes are kept by copy format. */
-   struct mali_shader *copy[1][5];
-   struct mali_shader *copy_tex_fmt[MALI_META_COPY_FMT_COUNT];
-#else
-   struct mali_shader *copy[2][5];   /* [source is a texture][log2 block bytes] */
-#endif
-   struct mali_shader *copy_quad[3]; /* [log2 block bytes] */
+   /* The copy shaders, [wide][kind][log2 block bytes]; v7 keeps TEX and
+    * TEX_X4 by copy format instead, as it reads an AFBC plane in its own
+    * format. */
+   struct mali_shader *copy[2][MALI_META_COPY_KIND_COUNT][5];
    unsigned count, cap;
    struct mali_meta_fs_entry *e;
 };
@@ -124,10 +118,11 @@ out_type(enum mali_meta_fs_type t)
 
 /* A texture instruction reading texture `tex` with sampler 0: entries
  * 1 + tex and 0 of resource table 0, or on v7 entries tex and 0 of the
- * draw's or dispatch's Texture and Sampler tables. */
+ * draw's or dispatch's Texture and Sampler tables. txf_ms takes the sample
+ * index `sample` where the others take a level of detail. */
 static nir_def *
-tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
-       nir_alu_type type)
+tex_op_ms(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
+          nir_alu_type type, nir_def *sample)
 {
 #if PAN_ARCH < 9
    nir_tex_instr *t = nir_tex_instr_create(b->shader, 2);
@@ -135,7 +130,7 @@ tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
    nir_tex_instr *t = nir_tex_instr_create(b->shader, 4);
 #endif
    t->op = op;
-   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t->sampler_dim = op == nir_texop_txf_ms ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
    t->is_array = array;
    t->dest_type = type;
 #if PAN_ARCH < 9
@@ -146,8 +141,11 @@ tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
 #endif
    t->coord_components = coord->num_components;
    t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
-   t->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, op == nir_texop_txf ? nir_imm_int(b, 0)
-                                                                         : nir_imm_float(b, 0.0f));
+   if (op == nir_texop_txf_ms)
+      t->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index, sample);
+   else
+      t->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, op == nir_texop_txf ? nir_imm_int(b, 0)
+                                                                            : nir_imm_float(b, 0.0f));
 #if PAN_ARCH >= 9
    /* Valhall takes complete handles as sources (pan_nir_lower_tex.c). */
    t->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
@@ -161,10 +159,83 @@ tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
 }
 
 static nir_def *
+tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
+       nir_alu_type type)
+{
+   return tex_op_ms(b, op, tex, coord, array, type, NULL);
+}
+
+static nir_def *
+fetch_coord(nir_builder *b, nir_def *xy, nir_def *layer)
+{
+   return layer ? nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1), layer) : xy;
+}
+
+static nir_def *
 fetch(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, nir_alu_type type)
 {
-   nir_def *c = layer ? nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1), layer) : xy;
-   return tex_op(b, nir_texop_txf, tex, c, layer != NULL, type);
+   return tex_op(b, nir_texop_txf, tex, fetch_coord(b, xy, layer), layer != NULL, type);
+}
+
+/* Sample `sample` of a multisampled texture at (x, y, layer). */
+static nir_def *
+fetch_ms(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, nir_def *sample,
+         nir_alu_type type)
+{
+   return tex_op_ms(b, nir_texop_txf_ms, tex, fetch_coord(b, xy, layer), layer != NULL, type,
+                    sample);
+}
+
+/* The 1 << ms_log2 samples of a multisampled texture at (x, y, layer)
+ * resolved with `mode` (VkResolveModeFlagBits): sample 0, their average,
+ * minimum or maximum, as floats or (stencil, integer colour) unsigned. */
+static nir_def *
+resolve_samples(nir_builder *b, unsigned tex, nir_def *xy, nir_def *layer, unsigned ms_log2,
+                VkResolveModeFlagBits mode, nir_alu_type type)
+{
+   const bool fl = type == nir_type_float32;
+   nir_def *v = fetch_ms(b, tex, xy, layer, nir_imm_int(b, 0), type);
+   if (mode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
+      return v;
+   for (unsigned i = 1; i < (1u << ms_log2); i++) {
+      nir_def *s = fetch_ms(b, tex, xy, layer, nir_imm_int(b, i), type);
+      switch (mode) {
+      case VK_RESOLVE_MODE_AVERAGE_BIT: v = nir_fadd(b, v, s); break;
+      case VK_RESOLVE_MODE_MIN_BIT: v = fl ? nir_fmin(b, v, s) : nir_umin(b, v, s); break;
+      case VK_RESOLVE_MODE_MAX_BIT: v = fl ? nir_fmax(b, v, s) : nir_umax(b, v, s); break;
+      default: UNREACHABLE("resolve mode");
+      }
+   }
+   if (mode == VK_RESOLVE_MODE_AVERAGE_BIT)
+      v = nir_fmul_imm(b, v, 1.0 / (1u << ms_log2));
+   return v;
+}
+
+/* RESOLVE: inside the area the source texture `tex` resolved at the
+ * fragment's position + copy_delta; outside, texture tex + 1 (the target
+ * itself) where it is. */
+static nir_def *
+resolve_or_keep(nir_builder *b, const struct mali_meta_fs_key *key, unsigned tex, nir_def *xy,
+                nir_def *layer, nir_def *inside, VkResolveModeFlagBits mode, nir_alu_type type)
+{
+   nir_def *delta = push_load(b, 2, 32, offsetof(struct mali_meta_fs_push, copy_delta));
+   nir_def *r = resolve_samples(b, tex, nir_iadd(b, xy, delta), layer, key->ms_log2, mode, type);
+   return nir_bcsel(b, inside, r, fetch(b, tex + 1, xy, layer, type));
+}
+
+/* A preload's fetch of the target it loads: with samples, the sample the
+ * invocation runs for (so the shader runs per sample). */
+static nir_def *
+fetch_target(nir_builder *b, const struct mali_meta_fs_key *key, unsigned tex, nir_def *xy,
+             nir_def *layer, nir_alu_type type)
+{
+   if (key->ms_log2) {
+      /* What spirv_to_nir sets for SampleId: the shader runs per sample
+       * (pan_shader_info fs.sample_shading). */
+      b->shader->info.fs.uses_sample_shading = true;
+      return fetch_ms(b, tex, xy, layer, nir_load_sample_id(b), type);
+   }
+   return fetch(b, tex, xy, layer, type);
 }
 
 static void
@@ -177,7 +248,7 @@ store_out(nir_builder *b, gl_frag_result loc, const struct glsl_type *type, nir_
 
 static nir_def *surface_addr(nir_builder *b, nir_def *base, nir_def *layer_stride,
                              nir_def *row_stride, nir_def *x, nir_def *y, nir_def *z,
-                             nir_def *shift, unsigned elem);
+                             nir_def *shift, unsigned elem, bool wide);
 
 /* Components and bit size of a raw load or store of one block. */
 static void
@@ -209,7 +280,8 @@ copy_raw_load(nir_builder *b, const struct mali_meta_fs_key *key, nir_def *sxy, 
       push_load(b, 1, 64, offsetof(struct mali_meta_fs_push, copy_layer_stride)),
       push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, copy_row_stride)),
       nir_channel(b, sxy, 0), nir_channel(b, sxy, 1), z ? z : nir_imm_int(b, 0),
-      push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, copy_tile_shift)), elem);
+      push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, copy_tile_shift)), elem,
+      key->copy_wide);
    return raw_to_uvec4(b, nir_load_global(b, comps, bits, addr, .align_mul = MIN2(elem, 16)));
 }
 
@@ -346,9 +418,11 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
                    key->rt_op[i] == MALI_META_FS_BLIT ||
                    key->rt_op[i] == MALI_META_FS_COPY ||
                    key->rt_op[i] == MALI_META_FS_COPY_OUT ||
-                   key->rt_op[i] == MALI_META_FS_STORE;
+                   key->rt_op[i] == MALI_META_FS_STORE ||
+                   key->rt_op[i] == MALI_META_FS_RESOLVE;
    need_area |= key->z_op == MALI_META_FS_CLEAR_IN_AREA ||
-                key->s_op == MALI_META_FS_CLEAR_IN_AREA;
+                key->s_op == MALI_META_FS_CLEAR_IN_AREA ||
+                key->z_op == MALI_META_FS_RESOLVE || key->s_op == MALI_META_FS_RESOLVE;
 #if PAN_ARCH < 9
    need_area |= key->z_op == MALI_META_FS_BLIT || key->s_op == MALI_META_FS_BLIT ||
                 key->z_op == MALI_META_FS_COPY;
@@ -390,7 +464,8 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
             nir_imm_int64(b, 0),
             push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, store_row_stride)),
             nir_channel(b, dxy, 0), nir_channel(b, dxy, 1), nir_imm_int(b, 0),
-            push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, store_tile_shift)), elem);
+            push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, store_tile_shift)), elem,
+            key->copy_wide);
          nir_def *v = nir_trim_vector(b, in, comps);
          if (bits != 32)
             v = nir_u2uN(b, v, bits);
@@ -406,13 +481,22 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       nir_def *v;
       switch (op) {
       case MALI_META_FS_LOAD:
-         v = fetch(b, tex++, xy, layer, type);
+         v = fetch_target(b, key, tex++, xy, layer, type);
          break;
       case MALI_META_FS_CLEAR:
          v = clear;
          break;
       case MALI_META_FS_CLEAR_IN_AREA:
-         v = nir_bcsel(b, inside, clear, fetch(b, tex++, xy, layer, type));
+         v = nir_bcsel(b, inside, clear, fetch_target(b, key, tex++, xy, layer, type));
+         break;
+      case MALI_META_FS_RESOLVE:
+         /* Vulkan resolves float and normalized colour by the average,
+          * integer colour by sample 0. */
+         v = resolve_or_keep(b, key, tex, xy, layer, inside,
+                             type == nir_type_float32 ? VK_RESOLVE_MODE_AVERAGE_BIT
+                                                      : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+                             type);
+         tex += 2;
          break;
       case MALI_META_FS_BLIT: {
          nir_def *uv = blit_coord(b, pos, layer);
@@ -497,13 +581,17 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       nir_pop_if(b, NULL);
       store_out(b, FRAG_RESULT_DEPTH, glsl_float_type(), nir_if_phi(b, in, out));
       tex += key->copy_src_tex ? 2 : 1;
-   } else if (key->z_op != MALI_META_FS_NONE) {
+   } else if (key->z_op == MALI_META_FS_RESOLVE) {
 #else
-   if (key->z_op != MALI_META_FS_NONE) {
+   if (key->z_op == MALI_META_FS_RESOLVE) {
 #endif
+      nir_def *v = resolve_or_keep(b, key, tex, xy, layer, inside, key->z_mode, nir_type_float32);
+      store_out(b, FRAG_RESULT_DEPTH, glsl_float_type(), nir_channel(b, v, 0));
+      tex += 2;
+   } else if (key->z_op != MALI_META_FS_NONE) {
       nir_def *clear = push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, clear_depth));
       nir_def *v = key->z_op == MALI_META_FS_CLEAR ? clear :
-                   nir_channel(b, fetch(b, tex++, xy, layer, nir_type_float32), 0);
+                   nir_channel(b, fetch_target(b, key, tex++, xy, layer, nir_type_float32), 0);
       if (key->z_op == MALI_META_FS_CLEAR_IN_AREA)
          v = nir_bcsel(b, inside, clear, v);
       store_out(b, FRAG_RESULT_DEPTH, glsl_float_type(), v);
@@ -513,19 +601,29 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       store_out(b, FRAG_RESULT_STENCIL, glsl_int_type(),
                 blit_zs(b, tex, pos, xy, layer, inside, nir_type_uint32));
       tex += 2;
-   } else if (key->s_op != MALI_META_FS_NONE) {
+   } else if (key->s_op == MALI_META_FS_RESOLVE) {
 #else
-   if (key->s_op != MALI_META_FS_NONE) {
+   if (key->s_op == MALI_META_FS_RESOLVE) {
 #endif
+      nir_def *v = resolve_or_keep(b, key, tex, xy, layer, inside, key->s_mode, nir_type_uint32);
+      store_out(b, FRAG_RESULT_STENCIL, glsl_int_type(), nir_channel(b, v, 0));
+      tex += 2;
+   } else if (key->s_op != MALI_META_FS_NONE) {
       nir_def *clear = push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, clear_stencil));
       nir_def *v = key->s_op == MALI_META_FS_CLEAR ? clear :
-                   nir_channel(b, fetch(b, tex++, xy, layer, nir_type_uint32), 0);
+                   nir_channel(b, fetch_target(b, key, tex++, xy, layer, nir_type_uint32), 0);
       if (key->s_op == MALI_META_FS_CLEAR_IN_AREA)
          v = nir_bcsel(b, inside, clear, v);
       store_out(b, FRAG_RESULT_STENCIL, glsl_int_type(), v);
    }
 
    return b->shader;
+}
+
+nir_shader *
+MALI_PER_ARCH(meta_fs_nir)(struct mali_device *dev, const struct mali_meta_fs_key *key)
+{
+   return build_fs(dev, key);
 }
 
 const struct mali_shader *
@@ -597,19 +695,15 @@ MALI_PER_ARCH(meta_gfx_finish)(struct mali_device *dev)
    struct mali_meta_gfx *mg = dev->meta_gfx;
    if (!mg)
       return;
-   for (unsigned t = 0; t < ARRAY_SIZE(mg->copy); t++) {
-      for (unsigned i = 0; i < ARRAY_SIZE(mg->copy[t]); i++)
-         MALI_PER_ARCH(shader_unref)(dev, mg->copy[t][i]);
+   for (unsigned w = 0; w < ARRAY_SIZE(mg->copy); w++) {
+      for (unsigned k = 0; k < ARRAY_SIZE(mg->copy[w]); k++) {
+         for (unsigned i = 0; i < ARRAY_SIZE(mg->copy[w][k]); i++)
+            MALI_PER_ARCH(shader_unref)(dev, mg->copy[w][k][i]);
+      }
    }
-   for (unsigned i = 0; i < ARRAY_SIZE(mg->copy_quad); i++)
-      MALI_PER_ARCH(shader_unref)(dev, mg->copy_quad[i]);
    for (unsigned i = 0; i < mg->count; i++)
       MALI_PER_ARCH(shader_unref)(dev, mg->e[i].shader);
    free(mg->e);
-#if PAN_ARCH < 9
-   for (unsigned i = 0; i < ARRAY_SIZE(mg->copy_tex_fmt); i++)
-      MALI_PER_ARCH(shader_unref)(dev, mg->copy_tex_fmt[i]);
-#endif
    free(mg);
    dev->meta_gfx = NULL;
 }
@@ -689,7 +783,9 @@ v7_meta_rsd(struct mali_cmd_buffer *cmd, const struct mali_shader *fs,
       cfg.shader.sampler_count = 1;
 
       cfg.multisample_misc.sample_mask = 0xffff;
-      cfg.multisample_misc.multisample_enable = false;
+      /* In a multisampled pass every sample the rectangle covers; a shader
+       * that reads its sample runs per sample (mali_v7_rsd_shader). */
+      cfg.multisample_misc.multisample_enable = r->samples > 1;
       cfg.multisample_misc.depth_function = MALI_FUNC_ALWAYS;
       cfg.multisample_misc.depth_write_mask = key->z_op != MALI_META_FS_NONE;
 
@@ -944,7 +1040,10 @@ MALI_PER_ARCH(meta_fs_dcd)(struct mali_cmd_buffer *cmd, const struct mali_shader
       cfg.flags_0.allow_forward_pixel_to_kill = frame_shader && !zs;
       cfg.flags_0.allow_forward_pixel_to_be_killed = true;
       cfg.flags_0.clean_fragment_write = frame_shader;
-      cfg.flags_0.multisample_enable = false;
+      /* In a multisampled pass every sample the rectangle covers; a shader
+       * that reads its sample runs per sample, as panvk's frame shaders. */
+      cfg.flags_0.multisample_enable = r->samples > 1;
+      cfg.flags_0.evaluate_per_sample = fs->info.fs.sample_shading;
       cfg.flags_0.occlusion_query = MALI_OCCLUSION_MODE_DISABLED;
       cfg.flags_1.sample_mask = 0xffff;
       cfg.flags_1.render_target_mask = written;
@@ -1008,13 +1107,15 @@ copy_push(nir_builder *b, unsigned bits, size_t off)
 }
 
 /*
- * Byte address of block (x, y) of layer z. Within a u-interleaved tile the
- * block index is spread(y) * 3 ^ spread(x) (pan_tiling.c: bit_duplication
- * and space_4); with a tile shift of 0 the formula is the linear one.
+ * Byte offset of block (x, y) of layer z from block (0, 0) of layer 0.
+ * Within a u-interleaved tile the block index is spread(y) * 3 ^ spread(x)
+ * (pan_tiling.c: bit_duplication and space_4); with a tile shift of 0 the
+ * formula is the linear one. In 32 bits, or in 64 when wide
+ * (mali_meta_copy_key::wide); layer_stride is 64 bits either way.
  */
 static nir_def *
-surface_addr(nir_builder *b, nir_def *base, nir_def *layer_stride, nir_def *row_stride,
-             nir_def *x, nir_def *y, nir_def *z, nir_def *shift, unsigned elem)
+surface_offset(nir_builder *b, nir_def *layer_stride, nir_def *row_stride, nir_def *x,
+               nir_def *y, nir_def *z, nir_def *shift, unsigned elem, bool wide)
 {
    nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), shift), -1);
    nir_def *tx = nir_ushr(b, x, shift);
@@ -1022,29 +1123,82 @@ surface_addr(nir_builder *b, nir_def *base, nir_def *layer_stride, nir_def *row_
    nir_def *idx = nir_ixor(b, nir_imul_imm(b, spread4(b, nir_iand(b, y, mask)), 3),
                            spread4(b, nir_iand(b, x, mask)));
    nir_def *blocks = nir_iadd(b, nir_ishl(b, tx, nir_ishl_imm(b, shift, 1)), idx);
+   if (!wide) {
+      nir_def *off = nir_iadd(b, nir_imul(b, ty, row_stride), nir_imul_imm(b, blocks, elem));
+      return nir_iadd(b, off, nir_imul(b, z, nir_u2u32(b, layer_stride)));
+   }
    nir_def *off = nir_iadd(b, nir_imul(b, nir_u2u64(b, ty), nir_u2u64(b, row_stride)),
                            nir_u2u64(b, nir_imul_imm(b, blocks, elem)));
-   off = nir_iadd(b, off, nir_imul(b, nir_u2u64(b, z), layer_stride));
-   return nir_iadd(b, base, off);
+   return nir_iadd(b, off, nir_imul(b, nir_u2u64(b, z), layer_stride));
 }
 
-static nir_shader *
-build_copy(struct mali_device *dev, unsigned elem_log2, bool src_tex)
+/* A surface offset (32 or 64 bits) added to a 64-bit address. */
+static nir_def *
+offset_addr(nir_builder *b, nir_def *base, nir_def *off)
 {
-   const unsigned elem = 1u << elem_log2;
+   return nir_iadd(b, base, off->bit_size == 64 ? off : nir_u2u64(b, off));
+}
+
+static nir_def *
+surface_addr(nir_builder *b, nir_def *base, nir_def *layer_stride, nir_def *row_stride,
+             nir_def *x, nir_def *y, nir_def *z, nir_def *shift, unsigned elem, bool wide)
+{
+   return offset_addr(b, base,
+                      surface_offset(b, layer_stride, row_stride, x, y, z, shift, elem, wide));
+}
+
+/* The copy's destination block (gx + dst_x, gy + dst_y) of layer gz; a
+ * linear destination needs no tile shift from the push. */
+static nir_def *
+copy_dst_addr(nir_builder *b, nir_def *gx, nir_def *gy, nir_def *gz, unsigned elem, bool wide,
+              bool linear)
+{
+   return surface_addr(
+      b, copy_push(b, 64, COPY_PUSH(dst)), copy_push(b, 64, COPY_PUSH(dst_layer_stride)),
+      copy_push(b, 32, COPY_PUSH(dst_row_stride)),
+      nir_iadd(b, gx, copy_push(b, 32, COPY_PUSH(dst_x))),
+      nir_iadd(b, gy, copy_push(b, 32, COPY_PUSH(dst_y))), gz,
+      linear ? nir_imm_int(b, 0) : copy_push(b, 32, COPY_PUSH(dst_tile_shift)), elem, wide);
+}
+
+/* The bytes of a copy key's blocks. */
+static unsigned
+copy_elem(const struct mali_meta_copy_key *key)
+{
+#if PAN_ARCH < 9
+   if (key->kind == MALI_META_COPY_TEX || key->kind == MALI_META_COPY_TEX_X4)
+      return util_format_get_blocksize(mali_meta_copy_fmt_pipe(key->fmt));
+#endif
+   return 1u << key->elem_log2;
+}
+
+/* Block (sx, sy) of layer gz of texture 0 as comps 32-bit words: the
+ * block's bits, zero above them when it is smaller than a word. */
+static nir_def *
+copy_tex_block(nir_builder *b, const struct mali_meta_copy_key *key, nir_def *sx, nir_def *sy,
+               nir_def *gz, unsigned comps)
+{
+#if PAN_ARCH < 9
+   /* v7: the texel in the copy format, packed into the block's bits
+    * (one value of at most 32 bits). */
+   assert(comps == 1);
+   nir_def *t = fetch(b, 0, nir_vec2(b, sx, sy), gz, nir_type_float32);
+   return nir_format_pack_rgba(b, mali_meta_copy_fmt_pipe(key->fmt), t);
+#else
+   /* txf in the uint format of the block size: the block's bits in the
+    * first components. */
+   return nir_trim_vector(b, fetch(b, 0, nir_vec2(b, sx, sy), gz, nir_type_uint32), comps);
+#endif
+}
+
+/* RAW and TEX: one block per invocation. */
+static void
+build_copy(nir_builder *b, const struct mali_meta_copy_key *key, nir_def *gx, nir_def *gy,
+           nir_def *gz)
+{
+   const unsigned elem = copy_elem(key);
    unsigned comps, bits;
    raw_block_type(elem, &comps, &bits);
-
-   nir_builder bld = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_COMPUTE),
-      "mali_meta_copy_%s%u", src_tex ? "tex" : "image", elem);
-   nir_builder *b = &bld;
-   b->shader->info.workgroup_size[0] = MALI_META_COPY_WG;
-   b->shader->info.workgroup_size[1] = MALI_META_COPY_WG;
-   b->shader->info.workgroup_size[2] = 1;
-
-   nir_def *id = nir_load_global_invocation_id(b, 32);
-   nir_def *gx = nir_channel(b, id, 0), *gy = nir_channel(b, id, 1), *gz = nir_channel(b, id, 2);
    nir_def *w = copy_push(b, 32, COPY_PUSH(width));
    nir_def *h = copy_push(b, 32, COPY_PUSH(height));
 
@@ -1053,53 +1207,108 @@ build_copy(struct mali_device *dev, unsigned elem_log2, bool src_tex)
       nir_def *sx = nir_iadd(b, gx, copy_push(b, 32, COPY_PUSH(src_x)));
       nir_def *sy = nir_iadd(b, gy, copy_push(b, 32, COPY_PUSH(src_y)));
       nir_def *v;
-      if (src_tex) {
-         /* txf in the uint format of the block size: the block's bits in
-          * the first components. */
-         v = fetch(b, 0, nir_vec2(b, sx, sy), gz, nir_type_uint32);
-         v = nir_trim_vector(b, v, comps);
+      if (key->kind == MALI_META_COPY_TEX) {
+         v = copy_tex_block(b, key, sx, sy, gz, comps);
          if (bits < 32)
             v = nir_u2uN(b, v, bits);
       } else {
          nir_def *sa = surface_addr(
             b, copy_push(b, 64, COPY_PUSH(src)), copy_push(b, 64, COPY_PUSH(src_layer_stride)),
             copy_push(b, 32, COPY_PUSH(src_row_stride)), sx, sy, gz,
-            copy_push(b, 32, COPY_PUSH(src_tile_shift)), elem);
+            copy_push(b, 32, COPY_PUSH(src_tile_shift)), elem, key->wide);
          v = nir_load_global(b, comps, bits, sa, .align_mul = MIN2(elem, 16));
       }
-      nir_def *da = surface_addr(
-         b, copy_push(b, 64, COPY_PUSH(dst)), copy_push(b, 64, COPY_PUSH(dst_layer_stride)),
-         copy_push(b, 32, COPY_PUSH(dst_row_stride)),
-         nir_iadd(b, gx, copy_push(b, 32, COPY_PUSH(dst_x))),
-         nir_iadd(b, gy, copy_push(b, 32, COPY_PUSH(dst_y))), gz,
-         copy_push(b, 32, COPY_PUSH(dst_tile_shift)), elem);
-      nir_store_global(b, v, da, .write_mask = BITFIELD_MASK(comps),
-                       .align_mul = MIN2(elem, 16));
+      nir_store_global(b, v, copy_dst_addr(b, gx, gy, gz, elem, key->wide, false),
+                       .write_mask = BITFIELD_MASK(comps), .align_mul = MIN2(elem, 16));
    }
    nir_pop_if(b, NULL);
-   return b->shader;
 }
 
 /*
- * Linear -> u-interleaved, a 4x4 group of blocks per invocation. Within a
- * tile, index bit 2i is x_i ^ y_i and bit 2i+1 is y_i, so the group at an
- * aligned (x, y) fills indices 0..15 of its run: block k of the run is at
- * y0 = k1, x0 = k0 ^ y0, y1 = k3, x1 = k2 ^ y1.
+ * TEX_X4: blocks x0 .. x0 + 3 (x0 = 4 * gx) of a row, which are contiguous
+ * in the linear destination, stored as whole words. In the last
+ * invocation of a row whose width is not a multiple of 4 the blocks past
+ * the end fetch the row's last block again and are not stored.
  */
-static nir_shader *
-build_copy_quad(struct mali_device *dev, unsigned elem_log2)
+static void
+build_copy_tex_x4(nir_builder *b, const struct mali_meta_copy_key *key, nir_def *gx,
+                  nir_def *gy, nir_def *gz)
 {
-   const unsigned elem = 1u << elem_log2;
-   nir_builder bld = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_COMPUTE),
-      "mali_meta_copy_quad%u", elem);
-   nir_builder *b = &bld;
-   b->shader->info.workgroup_size[0] = MALI_META_COPY_WG;
-   b->shader->info.workgroup_size[1] = MALI_META_COPY_WG;
-   b->shader->info.workgroup_size[2] = 1;
+   const unsigned elem = copy_elem(key);
+   unsigned comps, bits;
+   raw_block_type(elem, &comps, &bits);
+   nir_def *w = copy_push(b, 32, COPY_PUSH(width));
+   nir_def *h = copy_push(b, 32, COPY_PUSH(height));
+   nir_def *x0 = nir_ishl_imm(b, gx, 2);
 
-   nir_def *id = nir_load_global_invocation_id(b, 32);
-   nir_def *gx = nir_channel(b, id, 0), *gy = nir_channel(b, id, 1), *gz = nir_channel(b, id, 2);
+   nir_push_if(b, nir_iand(b, nir_ult(b, x0, w), nir_ult(b, gy, h)));
+   {
+      nir_def *src_x = copy_push(b, 32, COPY_PUSH(src_x));
+      nir_def *sy = nir_iadd(b, gy, copy_push(b, 32, COPY_PUSH(src_y)));
+      nir_def *last = nir_iadd_imm(b, w, -1);
+      nir_def *v[4];
+      for (unsigned k = 0; k < 4; k++) {
+         nir_def *x = k ? nir_umin(b, nir_iadd_imm(b, x0, k), last) : x0;
+         v[k] = copy_tex_block(b, key, nir_iadd(b, x, src_x), sy, gz, comps);
+      }
+
+      /* The four blocks as 4 * elem bytes of 32-bit words. */
+      nir_def *words[16];
+      unsigned nwords = 0;
+      if (elem >= 4) {
+         for (unsigned k = 0; k < 4; k++) {
+            for (unsigned c = 0; c < comps; c++)
+               words[nwords++] = nir_channel(b, v[k], c);
+         }
+      } else {
+         const unsigned per_word = 4 / elem;
+         for (unsigned k = 0; k < 4; k++) {
+            nir_def *p = k % per_word ? nir_ishl_imm(b, v[k], (k % per_word) * bits) : v[k];
+            if (k % per_word)
+               words[nwords - 1] = nir_ior(b, words[nwords - 1], p);
+            else
+               words[nwords++] = p;
+         }
+      }
+
+      nir_def *da = copy_dst_addr(b, x0, gy, gz, elem, key->wide, true);
+      nir_push_if(b, nir_ult(b, nir_iadd_imm(b, x0, 3), w));
+      {
+         for (unsigned i = 0; i < nwords; i += 4) {
+            const unsigned n = MIN2(4, nwords - i);
+            nir_store_global(b, nir_vec(b, &words[i], n), nir_iadd_imm(b, da, i * 4),
+                             .write_mask = BITFIELD_MASK(n), .align_mul = MIN2(elem, 16));
+         }
+      }
+      nir_push_else(b, NULL);
+      {
+         /* Block 0 is inside the row, block 3 is not. */
+         for (unsigned k = 0; k < 3; k++) {
+            if (k)
+               nir_push_if(b, nir_ult(b, nir_iadd_imm(b, x0, k), w));
+            nir_def *vk = bits < 32 ? nir_u2uN(b, v[k], bits) : v[k];
+            nir_store_global(b, vk, nir_iadd_imm(b, da, k * elem),
+                             .write_mask = BITFIELD_MASK(comps), .align_mul = MIN2(elem, 16));
+            if (k)
+               nir_pop_if(b, NULL);
+         }
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+}
+
+/*
+ * QUAD: linear -> u-interleaved, a 4x4 group of blocks per invocation.
+ * Within a tile, index bit 2i is x_i ^ y_i and bit 2i+1 is y_i, so the
+ * group at an aligned (x, y) fills indices 0..15 of its run: block k of
+ * the run is at y0 = k1, x0 = k0 ^ y0, y1 = k3, x1 = k2 ^ y1.
+ */
+static void
+build_copy_quad(nir_builder *b, const struct mali_meta_copy_key *key, nir_def *gx, nir_def *gy,
+                nir_def *gz)
+{
+   const unsigned elem = copy_elem(key);
    nir_def *w = copy_push(b, 32, COPY_PUSH(width));
    nir_def *h = copy_push(b, 32, COPY_PUSH(height));
 
@@ -1108,12 +1317,21 @@ build_copy_quad(struct mali_device *dev, unsigned elem_log2)
       nir_def *qx = nir_ishl_imm(b, gx, 2), *qy = nir_ishl_imm(b, gy, 2);
       nir_def *sx = nir_iadd(b, qx, copy_push(b, 32, COPY_PUSH(src_x)));
       nir_def *sy = nir_iadd(b, qy, copy_push(b, 32, COPY_PUSH(src_y)));
+      nir_def *src = copy_push(b, 64, COPY_PUSH(src));
       nir_def *src_row = copy_push(b, 32, COPY_PUSH(src_row_stride));
-      /* Row (sy + r) of the source starts at row0 + r * src_row. */
-      nir_def *row0 = surface_addr(
-         b, copy_push(b, 64, COPY_PUSH(src)), copy_push(b, 64, COPY_PUSH(src_layer_stride)),
-         src_row, sx, sy, gz, nir_imm_int(b, 0), elem);
-      nir_def *src_row64 = nir_u2u64(b, src_row);
+      /* Row (sy + r) of the source starts r * src_row bytes after row sy. */
+      nir_def *off0 = surface_offset(b, copy_push(b, 64, COPY_PUSH(src_layer_stride)), src_row,
+                                     sx, sy, gz, nir_imm_int(b, 0), elem, key->wide);
+      /* 32-bit offsets: the four rows' addresses; 64-bit: row 0's, plus
+       * r * src_row in 64 bits per load. */
+      nir_def *row0 = NULL, *src_row64 = NULL, *rows[4];
+      if (key->wide) {
+         row0 = offset_addr(b, src, off0);
+         src_row64 = nir_u2u64(b, src_row);
+      } else {
+         for (unsigned r = 0; r < 4; r++)
+            rows[r] = offset_addr(b, src, nir_iadd(b, off0, nir_imul_imm(b, src_row, r)));
+      }
 
       nir_def *words[16] = {0};
       const unsigned per_word = 4 / elem;
@@ -1121,7 +1339,10 @@ build_copy_quad(struct mali_device *dev, unsigned elem_log2)
          const unsigned y0 = (k >> 1) & 1, x0 = (k & 1) ^ y0;
          const unsigned y1 = (k >> 3) & 1, x1 = ((k >> 2) & 1) ^ y1;
          const unsigned lx = x0 | (x1 << 1), ly = y0 | (y1 << 1);
-         nir_def *a = nir_iadd(b, row0, nir_iadd_imm(b, nir_imul_imm(b, src_row64, ly), lx * elem));
+         nir_def *a =
+            key->wide
+               ? nir_iadd(b, row0, nir_iadd_imm(b, nir_imul_imm(b, src_row64, ly), lx * elem))
+               : nir_iadd_imm(b, rows[ly], lx * elem);
          nir_def *v = nir_load_global(b, 1, elem * 8, a, .align_mul = elem);
          if (elem < 4)
             v = nir_u2u32(b, v);
@@ -1131,12 +1352,7 @@ build_copy_quad(struct mali_device *dev, unsigned elem_log2)
          words[wi] = words[wi] ? nir_ior(b, words[wi], v) : v;
       }
 
-      nir_def *da = surface_addr(
-         b, copy_push(b, 64, COPY_PUSH(dst)), copy_push(b, 64, COPY_PUSH(dst_layer_stride)),
-         copy_push(b, 32, COPY_PUSH(dst_row_stride)),
-         nir_iadd(b, qx, copy_push(b, 32, COPY_PUSH(dst_x))),
-         nir_iadd(b, qy, copy_push(b, 32, COPY_PUSH(dst_y))), gz,
-         copy_push(b, 32, COPY_PUSH(dst_tile_shift)), elem);
+      nir_def *da = copy_dst_addr(b, qx, qy, gz, elem, key->wide, false);
       const unsigned nwords = 4 * elem;
       for (unsigned i = 0; i < nwords; i += 4) {
          nir_def *v = nir_vec4(b, words[i], words[i + 1], words[i + 2], words[i + 3]);
@@ -1144,129 +1360,18 @@ build_copy_quad(struct mali_device *dev, unsigned elem_log2)
       }
    }
    nir_pop_if(b, NULL);
-   return b->shader;
 }
 
-static const struct mali_shader *
-copy_get(struct mali_cmd_buffer *cmd, unsigned elem_log2, bool src_tex)
+nir_shader *
+MALI_PER_ARCH(meta_copy_nir)(struct mali_device *dev, const struct mali_meta_copy_key *key)
 {
-   struct mali_device *dev = cmd->dev;
-   struct mali_shader *s = NULL;
-
-   assert(elem_log2 < 5);
-#if PAN_ARCH < 9
-   /* v7 has no texture-source slots here (struct mali_meta_gfx). */
-   assert(!src_tex);
-#endif
-   simple_mtx_lock(&dev->meta_lock);
-   if (!dev->meta_gfx)
-      dev->meta_gfx = calloc(1, sizeof(struct mali_meta_gfx));
-   struct mali_meta_gfx *mg = dev->meta_gfx;
-   if (mg) {
-      s = mg->copy[src_tex][elem_log2];
-      if (!s) {
-         nir_shader *nir = build_copy(dev, elem_log2, src_tex);
-         MALI_PER_ARCH(shader_preprocess)(dev, nir);
-         const struct vk_pipeline_robustness_state rs = {
-            .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-            .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-            .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-            .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
-         };
-         const struct mali_shader_compile_info info = {.nir = nir, .rs = &rs};
-         blake3_hash hash;
-         struct mesa_blake3 h;
-         _mesa_blake3_init(&h);
-         _mesa_blake3_update(&h, src_tex ? "mali-meta-copy-tex" : "mali-meta-copy-image",
-                             src_tex ? 18 : 20);
-         _mesa_blake3_update(&h, &elem_log2, sizeof(elem_log2));
-         _mesa_blake3_final(&h, hash);
-         if (MALI_PER_ARCH(shader_compile)(dev, &info, hash, &s) != VK_SUCCESS)
-            s = NULL;
-         mg->copy[src_tex][elem_log2] = s;
-      }
-   }
-   simple_mtx_unlock(&dev->meta_lock);
-
-   if (!s)
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   return s;
-}
-
-const struct mali_shader *
-MALI_PER_ARCH(meta_copy_get)(struct mali_cmd_buffer *cmd, unsigned elem_log2)
-{
-   return copy_get(cmd, elem_log2, false);
-}
-
-const struct mali_shader *
-MALI_PER_ARCH(meta_copy_quad_get)(struct mali_cmd_buffer *cmd, unsigned elem_log2)
-{
-   struct mali_device *dev = cmd->dev;
-   struct mali_shader *s = NULL;
-
-   assert(elem_log2 < 3);
-   simple_mtx_lock(&dev->meta_lock);
-   if (!dev->meta_gfx)
-      dev->meta_gfx = calloc(1, sizeof(struct mali_meta_gfx));
-   struct mali_meta_gfx *mg = dev->meta_gfx;
-   if (mg) {
-      s = mg->copy_quad[elem_log2];
-      if (!s) {
-         nir_shader *nir = build_copy_quad(dev, elem_log2);
-         MALI_PER_ARCH(shader_preprocess)(dev, nir);
-         const struct vk_pipeline_robustness_state rs = {
-            .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-            .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-            .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-            .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
-         };
-         const struct mali_shader_compile_info info = {.nir = nir, .rs = &rs};
-         blake3_hash hash;
-         struct mesa_blake3 h;
-         _mesa_blake3_init(&h);
-         _mesa_blake3_update(&h, "mali-meta-copy-quad", 19);
-         _mesa_blake3_update(&h, &elem_log2, sizeof(elem_log2));
-         _mesa_blake3_final(&h, hash);
-         if (MALI_PER_ARCH(shader_compile)(dev, &info, hash, &s) != VK_SUCCESS)
-            s = NULL;
-         mg->copy_quad[elem_log2] = s;
-      }
-   }
-   simple_mtx_unlock(&dev->meta_lock);
-
-   if (!s)
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   return s;
-}
-
-#if PAN_ARCH >= 9
-const struct mali_shader *
-MALI_PER_ARCH(meta_copy_tex_get)(struct mali_cmd_buffer *cmd, unsigned elem_log2)
-{
-   return copy_get(cmd, elem_log2, true);
-}
-#else
-/*
- * The copy out of a v7 AFBC plane: build_copy with a texture source,
- * except that the texel is fetched in the copy format and packed into the
- * block's bits (one value of at most 32 bits) where build_copy fetches
- * the bits as uint. These shaders are cached by copy format, not by block
- * size as copy_get's are, so they have a builder and a getter of their
- * own.
- */
-static nir_shader *
-build_copy_tex_fmt(struct mali_device *dev, enum mali_meta_copy_fmt fmt)
-{
-   const enum pipe_format pf = mali_meta_copy_fmt_pipe(fmt);
-   const unsigned elem = util_format_get_blocksize(pf);
-   unsigned comps, bits;
-   raw_block_type(elem, &comps, &bits);
-   assert(comps == 1);
-
+   const char *kind = key->kind == MALI_META_COPY_QUAD     ? "quad"
+                      : key->kind == MALI_META_COPY_TEX    ? "tex"
+                      : key->kind == MALI_META_COPY_TEX_X4 ? "tex_x4_"
+                                                           : "image";
    nir_builder bld = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_COMPUTE),
-      "mali_meta_copy_tex_%s", util_format_short_name(pf));
+      "mali_meta_copy_%s%u%s", kind, copy_elem(key), key->wide ? "_wide" : "");
    nir_builder *b = &bld;
    b->shader->info.workgroup_size[0] = MALI_META_COPY_WG;
    b->shader->info.workgroup_size[1] = MALI_META_COPY_WG;
@@ -1274,44 +1379,40 @@ build_copy_tex_fmt(struct mali_device *dev, enum mali_meta_copy_fmt fmt)
 
    nir_def *id = nir_load_global_invocation_id(b, 32);
    nir_def *gx = nir_channel(b, id, 0), *gy = nir_channel(b, id, 1), *gz = nir_channel(b, id, 2);
-   nir_def *w = copy_push(b, 32, COPY_PUSH(width));
-   nir_def *h = copy_push(b, 32, COPY_PUSH(height));
-
-   nir_push_if(b, nir_iand(b, nir_ult(b, gx, w), nir_ult(b, gy, h)));
-   {
-      nir_def *sx = nir_iadd(b, gx, copy_push(b, 32, COPY_PUSH(src_x)));
-      nir_def *sy = nir_iadd(b, gy, copy_push(b, 32, COPY_PUSH(src_y)));
-      nir_def *t = fetch(b, 0, nir_vec2(b, sx, sy), gz, nir_type_float32);
-      nir_def *v = nir_format_pack_rgba(b, pf, t);
-      if (bits < 32)
-         v = nir_u2uN(b, v, bits);
-      nir_def *da = surface_addr(
-         b, copy_push(b, 64, COPY_PUSH(dst)), copy_push(b, 64, COPY_PUSH(dst_layer_stride)),
-         copy_push(b, 32, COPY_PUSH(dst_row_stride)),
-         nir_iadd(b, gx, copy_push(b, 32, COPY_PUSH(dst_x))),
-         nir_iadd(b, gy, copy_push(b, 32, COPY_PUSH(dst_y))), gz,
-         copy_push(b, 32, COPY_PUSH(dst_tile_shift)), elem);
-      nir_store_global(b, v, da, .write_mask = 0x1, .align_mul = elem);
-   }
-   nir_pop_if(b, NULL);
+   if (key->kind == MALI_META_COPY_QUAD)
+      build_copy_quad(b, key, gx, gy, gz);
+   else if (key->kind == MALI_META_COPY_TEX_X4)
+      build_copy_tex_x4(b, key, gx, gy, gz);
+   else
+      build_copy(b, key, gx, gy, gz);
    return b->shader;
 }
 
 const struct mali_shader *
-MALI_PER_ARCH(meta_copy_tex_fmt_get)(struct mali_cmd_buffer *cmd, enum mali_meta_copy_fmt fmt)
+MALI_PER_ARCH(meta_copy_shader)(struct mali_cmd_buffer *cmd, const struct mali_meta_copy_key *key)
 {
    struct mali_device *dev = cmd->dev;
    struct mali_shader *s = NULL;
 
-   assert(fmt > MALI_META_COPY_FMT_RAW && fmt < MALI_META_COPY_FMT_COUNT);
+   assert(key->kind < MALI_META_COPY_KIND_COUNT && key->elem_log2 < 5 &&
+          key->fmt < MALI_META_COPY_FMT_COUNT);
+   assert(key->kind != MALI_META_COPY_QUAD || key->elem_log2 < 3);
+#if PAN_ARCH < 9
+   const bool tex = key->kind == MALI_META_COPY_TEX || key->kind == MALI_META_COPY_TEX_X4;
+   assert(tex == (key->fmt != MALI_META_COPY_FMT_RAW));
+   const unsigned slot = tex ? key->fmt : key->elem_log2;
+#else
+   assert(key->fmt == MALI_META_COPY_FMT_RAW);
+   const unsigned slot = key->elem_log2;
+#endif
    simple_mtx_lock(&dev->meta_lock);
    if (!dev->meta_gfx)
       dev->meta_gfx = calloc(1, sizeof(struct mali_meta_gfx));
    struct mali_meta_gfx *mg = dev->meta_gfx;
    if (mg) {
-      s = mg->copy_tex_fmt[fmt];
+      s = mg->copy[key->wide != 0][key->kind][slot];
       if (!s) {
-         nir_shader *nir = build_copy_tex_fmt(dev, fmt);
+         nir_shader *nir = MALI_PER_ARCH(meta_copy_nir)(dev, key);
          MALI_PER_ARCH(shader_preprocess)(dev, nir);
          const struct vk_pipeline_robustness_state rs = {
             .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
@@ -1320,16 +1421,15 @@ MALI_PER_ARCH(meta_copy_tex_fmt_get)(struct mali_cmd_buffer *cmd, enum mali_meta
             .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
          };
          const struct mali_shader_compile_info info = {.nir = nir, .rs = &rs};
-         const uint32_t fmt_word = fmt;
          blake3_hash hash;
          struct mesa_blake3 h;
          _mesa_blake3_init(&h);
-         _mesa_blake3_update(&h, "mali-meta-copy-tex-fmt", 22);
-         _mesa_blake3_update(&h, &fmt_word, sizeof(fmt_word));
+         _mesa_blake3_update(&h, "mali-meta-copy", 14);
+         _mesa_blake3_update(&h, key, sizeof(*key));
          _mesa_blake3_final(&h, hash);
          if (MALI_PER_ARCH(shader_compile)(dev, &info, hash, &s) != VK_SUCCESS)
             s = NULL;
-         mg->copy_tex_fmt[fmt] = s;
+         mg->copy[key->wide != 0][key->kind][slot] = s;
       }
    }
    simple_mtx_unlock(&dev->meta_lock);
@@ -1338,7 +1438,6 @@ MALI_PER_ARCH(meta_copy_tex_fmt_get)(struct mali_cmd_buffer *cmd, enum mali_meta
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    return s;
 }
-#endif /* PAN_ARCH < 9 */
 
 /* ---------------------------------------------------------------------- */
 /* vkCmdClearAttachments                                                   */
@@ -1361,6 +1460,8 @@ fs_type(enum pipe_format f)
  * needed. The back half's cmd_run_fullscreen draws it: RUN_FULLSCREEN on
  * v11, one Fullscreen job per layer on v9. v7 has no Fullscreen job:
  * mali_v7_cmd_meta_quads draws the rectangle as one Tiler job per layer.
+ * In a multiview pass a rectangle's layers are the pass's views (Vulkan:
+ * its base layer is 0 and its count 1), so it is drawn once per view.
  */
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
@@ -1419,6 +1520,11 @@ MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attac
       return;
    }
    for (uint32_t i = 0; i < rectCount; i++) {
+      if (unlikely(r->desc.view_mask)) {
+         u_foreach_bit(view, r->desc.view_mask)
+            mali_v7_cmd_meta_quads(cmd, &tmpl, &pRects[i].rect, view, 1, true);
+         continue;
+      }
       mali_v7_cmd_meta_quads(cmd, &tmpl, &pRects[i].rect, pRects[i].baseArrayLayer,
                              pRects[i].layerCount, true);
    }
@@ -1431,6 +1537,11 @@ MALI_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer, uint32_t attac
    }
 
    for (uint32_t i = 0; i < rectCount; i++) {
+      if (unlikely(r->desc.view_mask)) {
+         u_foreach_bit(view, r->desc.view_mask)
+            MALI_PER_ARCH(cmd_run_fullscreen)(cmd, dcd.gpu, &pRects[i].rect, view, 1);
+         continue;
+      }
       MALI_PER_ARCH(cmd_run_fullscreen)(cmd, dcd.gpu, &pRects[i].rect, pRects[i].baseArrayLayer,
                                         pRects[i].layerCount);
    }

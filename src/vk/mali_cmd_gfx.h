@@ -17,7 +17,7 @@
  * the mali_jm_* files on v7 and v9): every function below has a mali_v7_,
  * a mali_v9_ and a mali_v11_ variant (MALI_PER_ARCH), except where an #if
  * limits one to some arches (cmd_run_fullscreen: v7 has no Fullscreen
- * job; meta_copy_tex_get, which v7 replaces with meta_copy_tex_fmt_get).
+ * job).
  */
 
 #ifndef MALI_CMD_GFX_H
@@ -40,6 +40,7 @@
 
 struct mali_cmd_buffer;
 struct mali_device;
+struct nir_shader;
 struct mali_graphics_pipeline;
 struct mali_image;
 struct mali_shader;
@@ -61,13 +62,10 @@ struct mali_cmd_slab {
    bool recycle;
    /* A MALI_WLS_SLAB_SIZE slab, kept on the device's free_wls_slabs. */
    bool wls;
-   /* A TLS buffer, kept on the device's free_tls_slabs. */
-   bool tls;
 };
 
 #define MALI_WLS_SLAB_SIZE (4ull << 20)
 #define MALI_FREE_WLS_SLABS_MAX 16
-#define MALI_FREE_TLS_SLABS_MAX 4
 
 /* The slab a command buffer carves its dispatches' WLS buffers from. */
 struct mali_wls_state {
@@ -165,6 +163,12 @@ mali_push_shadows_fini(struct mali_push_shadows *ps, const VkAllocationCallbacks
  * (levels 1, 3, 5, 7). */
 #define MALI_TILER_HIERARCHY_MASK 0xaa
 
+/* The hardware sample pattern of a pass with `samples` samples (1 or 4;
+ * pan_sample_pattern). The rotated 4x grid is Vulkan's standard 4-sample
+ * pattern. A macro: the genxml enums are per arch. */
+#define MALI_SAMPLE_PATTERN(samples)                                                   \
+   ((samples) == 4 ? MALI_SAMPLE_PATTERN_ROTATED_4X_GRID : MALI_SAMPLE_PATTERN_SINGLE_SAMPLED)
+
 enum mali_att_load {
    MALI_ATT_LOAD_DONT_CARE = 0,
    MALI_ATT_LOAD_CLEAR,
@@ -183,6 +187,9 @@ struct mali_fb_target {
    enum pipe_format format;         /* colour: view format; Z/S: the plane's */
    enum mali_att_load load;
    bool store;
+   /* The store op is NONE (store is false): a pass split for the
+    * provoking vertex (mali_fb.c split_provoking) leaves it unstored. */
+   bool store_none;
    /* The frame shader writes this target: a load, or a clear that a
     * partly covered tile cannot do through the tile buffer. */
    bool preload;
@@ -190,6 +197,29 @@ struct mali_fb_target {
     * on v7 an AFBC target of a pass whose tiles are smaller than a
     * superblock (mali_fb.c fb_begin). */
    bool always_write;
+};
+
+/*
+ * A resolve at the end of a render pass instance: where a multisampled
+ * attachment is resolved to (VkRenderingAttachmentInfo's resolve image
+ * view and mode). Kept beside the pass, not in it (mali_fb.c), so that a
+ * pass without resolves copies and clears no more than before.
+ */
+struct mali_fb_resolve {
+   const struct mali_image *image;
+   unsigned plane;
+   unsigned level;
+   unsigned layer;
+   enum pipe_format format;
+   VkResolveModeFlagBits mode;
+};
+
+#define MALI_FB_RESOLVE_Z 8
+#define MALI_FB_RESOLVE_S 9
+
+struct mali_fb_resolves {
+   uint32_t mask;                   /* bit i: rt[i]; MALI_FB_RESOLVE_Z, _S */
+   struct mali_fb_resolve rt[8], z, s;
 };
 
 struct mali_meta_fs_key;
@@ -217,6 +247,10 @@ struct mali_render_desc {
    struct mali_fb_target z, s;
    float clear_depth;
    uint8_t clear_stencil;
+   /* Multiview: the views the pass renders, view i into layer i
+    * (maxMultiviewViewCount is 8); 0 without multiview. Only these layers
+    * are loaded, cleared, drawn and stored. */
+   uint8_t view_mask;
    const struct mali_render_blit *blit;
 };
 
@@ -259,6 +293,11 @@ struct mali_render_state {
     * area leaves tiles partly covered. */
    uint32_t minx, miny, maxx, maxy;
    bool partial_tiles;
+   /* Samples per pixel of the pass: its attachments' (1 or 4; mali_fb.c
+    * fb_begin), or for a pass without attachments its first draw's
+    * (samples_from_draw, mali_fb_draw_samples). */
+   uint8_t samples;
+   bool samples_from_draw;
 
    /* The part of the bounding box the pass's draws can reach (their
     * scissor boxes), for the depth preload's frame-shader mode
@@ -271,13 +310,18 @@ struct mali_render_state {
    int crc_rt;
    uint32_t crc_clear_lo;
 
-   /* The Tiler Context's and Framebuffer Parameters' First provoking
-    * vertex bit (provokingVertexModePerPipeline is false: one mode for
-    * the whole pass). Taken from the first pipeline bound while the pass
-    * is active (mali_gfx_update_dirty); true, the hardware and Vulkan
-    * default, until one is. */
+   /* The pass's provoking-vertex mode: the Tiler Context's and
+    * Framebuffer Parameters' First provoking vertex bit on v9 and later,
+    * one bit for the whole pass; on v7 only the in-pass full-screen Tiler
+    * jobs read it, each draw has its own bit. True, the hardware and
+    * Vulkan default, until the pass's first app draw sets it from its
+    * pipeline (pv_set). On v9 and later pv_need is the mode a draw that
+    * reads a flat input fixed (MALI_PV_FIRST, MALI_PV_LAST; 0: none yet):
+    * a later such draw in the other mode splits the pass (mali_fb.c
+    * mali_fb_provoking). */
    bool first_provoking_vertex;
-   bool first_provoking_vertex_set;
+   bool pv_set;
+   uint8_t pv_need;
 
    /* v10's CRC (mali_fb_build, mali_cmd_render.c): the pass covers every
     * tile of the CRC target, and Framebuffer Parameters word 12 and word 1
@@ -318,6 +362,26 @@ enum mali_gfx_dirty {
    MALI_GFX_DIRTY_ALL      = (1u << 11) - 1,
 };
 
+/*
+ * mali_gfx_bind::slow and mali_gfx_draw_state::slow_mask: a draw whose
+ * pipeline has a bit the mask has takes the slow part of
+ * mali_gfx_update_dirty, one test for all of them. DYNAMIC: the pipeline
+ * repacks its words from dynamic state (always in the mask). ANY: every
+ * pipeline; in the mask until the pass's first app draw sets the pass's
+ * provoking-vertex mode. FLAT_FIRST, FLAT_LAST: a pipeline whose draws
+ * depend on the provoking vertex (v9 and later), in that mode; in the
+ * mask while the pass has not fixed that mode (mali_fb_provoking). POLY:
+ * a pipeline with a geometry or tessellation stage, whose lowering reads
+ * the mode from the command buffer's state (always in the mask).
+ */
+#define MALI_GFX_SLOW_DYNAMIC    (1u << 0)
+#define MALI_GFX_SLOW_ANY        (1u << 1)
+#define MALI_GFX_SLOW_FLAT_FIRST (1u << 2)
+#define MALI_GFX_SLOW_FLAT_LAST  (1u << 3)
+#define MALI_GFX_SLOW_POLY       (1u << 4)
+#define MALI_GFX_SLOW_ALWAYS     (MALI_GFX_SLOW_DYNAMIC | MALI_GFX_SLOW_POLY)
+#define MALI_GFX_SLOW_PV         (MALI_GFX_SLOW_ANY | MALI_GFX_SLOW_FLAT_FIRST | MALI_GFX_SLOW_FLAT_LAST)
+
 /* mali_gfx_draw_state::dynoff_pending. */
 #define MALI_GFX_DYNOFF_VS_SRT (1u << 0)
 #define MALI_GFX_DYNOFF_FS_SRT (1u << 1)
@@ -327,6 +391,9 @@ enum mali_gfx_dirty {
 struct mali_gfx_draw_state {
    struct mali_graphics_pipeline *pipeline;
    uint32_t dirty;
+   /* MALI_GFX_SLOW_*: what sends a draw down the slow part of
+    * mali_gfx_update_dirty. Set by mali_fb_begin and mali_fb_provoking. */
+   uint32_t slow_mask;
 
    /* The occlusion query active (vkCmdBeginQuery) and not ended yet: the
     * GPU address of its counter, 0 when there is none, and whether it
@@ -334,6 +401,13 @@ struct mali_gfx_draw_state {
     * passed. Draws recorded meanwhile carry them (MALI_GFX_DIRTY_OQ). */
    uint64_t oq_addr;
    bool oq_precise;
+   /* (These two sit in what would be padding.) The tessellator's heap was
+    * emptied in this command buffer. */
+   bool poly_heap_reset;
+   /* The viewport this pass of a draw goes to: 0, or for a pipeline whose
+    * vertex shader writes gl_ViewportIndex, each viewport in turn
+    * (mali_cmd_draw.c). */
+   uint32_t vp_pass;
 
    struct {
       uint64_t addr;
@@ -349,7 +423,8 @@ struct mali_gfx_draw_state {
    /* The last values the FAU blocks were built with. */
    int32_t first_vertex;
    uint32_t base_instance;
-   uint32_t draw_id;                /* v7: DrawIndex */
+   uint32_t draw_id;                /* v7, v9: DrawIndex */
+   uint32_t view_index;             /* v7, v9: the view being drawn (multiview) */
    uint64_t blend_descs[8];         /* fs.blend_descs, from the last blend build */
    uint32_t blend_shader_mask;      /* targets blended by a shader, last blend build */
 
@@ -359,16 +434,10 @@ struct mali_gfx_draw_state {
    const struct vk_vertex_input_state *vi;
    const uint16_t *vi_strides;
 
-   /* The last geometry-shader draw's libpoly parameter blocks, which its
+   /* System values kept here as the shaders read them: the last
+    * geometry-shader draw's libpoly parameter blocks, which its
     * rasterization shader reads (mali_cmd_draw.c draw_gs). */
-   uint64_t poly_vertex_params, poly_geometry_params, poly_tess_params;
-   /* The tessellator's heap was emptied in this command buffer. */
-   bool poly_heap_reset;
-
-   /* The viewport this pass of a draw goes to: 0, or for a pipeline whose
-    * vertex shader writes gl_ViewportIndex, each viewport in turn
-    * (mali_cmd_draw.c). */
-   uint32_t vp_pass;
+   struct mali_gfx_draw_sysvals sysvals;
 
    /* The mali_gfx_bind table keys of the tables in SRT_0 and SRT_2. */
    uint32_t vs_srt_key, fs_srt_key;
@@ -395,6 +464,11 @@ struct mali_gfx_draw_state {
    /* The pipeline's words repacked with this command buffer's dynamic
     * state, for pipelines whose baked words depend on it. */
    struct mali_gfx_baked dyn_baked;
+
+   /* Inside vkCmdDrawRunARMSX2, what the run built once for its groups
+    * (struct mali_draw_run_cache, mali_cmd_state.h); NULL otherwise. Last,
+    * so that the fields every draw reads keep their offsets. */
+   struct mali_draw_run_cache *run;
 };
 
 /* ---------------------------------------------------------------------- */
@@ -449,9 +523,10 @@ MALI_PER_ARCH_DECL(bool, cmd_render_tiler, (struct mali_cmd_buffer *cmd));
 
 /* Repacks every layer's Tiler Context with the pass's current
  * first_provoking_vertex: for when a full-screen draw built them (with
- * the default) before an app pipeline set the pass's mode
- * (mali_gfx_update_dirty). A no-op write of the same static words the
- * initial build packed, so it is safe to call again mid-recording. */
+ * the default), or draws whose fragment shader reads no flat input did,
+ * before a pipeline set the pass's mode (mali_fb_provoking). A no-op
+ * write of the same static words the initial build packed, so it is
+ * safe to call again mid-recording. */
 MALI_PER_ARCH_DECL(void, cmd_render_tiler_set_provoking_vertex,
                    (struct mali_cmd_buffer *cmd));
 
@@ -468,6 +543,28 @@ MALI_PER_ARCH_DECL(void, cmd_render_tiler_set_provoking_vertex,
  */
 MALI_PER_ARCH_DECL(bool, fb_begin,
                    (struct mali_cmd_buffer *cmd, const struct mali_render_desc *desc));
+
+/* mali_render_state::pv_need and mali_gfx_bind::pv_need. */
+#define MALI_PV_FIRST 1
+#define MALI_PV_LAST  2
+
+/*
+ * From the draw (mali_gfx_update_dirty), when its pipeline has a
+ * MALI_GFX_SLOW_PV bit in the slow mask: the first app draw of the pass
+ * sets the pass's provoking-vertex mode from its pipeline. On v9 and later
+ * the mode is one bit for the pass, and only a draw whose fragment shader
+ * reads a flat input depends on it; the first such draw fixes it, and one
+ * in the other mode ends the pass storing every target and goes on in a
+ * new one that loads them, as a suspended and resumed render pass
+ * instance does. Updates the slow mask. False on allocation failure.
+ */
+MALI_PER_ARCH_DECL(bool, fb_provoking, (struct mali_cmd_buffer *cmd));
+
+/* A pass without attachments takes its sample count from its first draw's
+ * rasterization samples (Vulkan has every draw of such a pass agree):
+ * called by cmd_render_tiler when r->samples_from_draw, before the tiler
+ * contexts are packed. */
+MALI_PER_ARCH_DECL(void, fb_draw_samples, (struct mali_cmd_buffer *cmd));
 
 /* Whether the pass needs fragment work: it tiled something, or a stored
  * target is cleared or always written. */
@@ -497,9 +594,19 @@ MALI_PER_ARCH_DECL(void, fb_fill_tsd,
 /* ---------------------------------------------------------------------- */
 /* mali_cmd_state.c                                                        */
 
-/* The per-thread TLS buffer of the command buffer, grown to at least
- * tls_size bytes per thread. 0 on failure. */
+/* A TLS buffer of the command buffer's own for at least tls_size bytes per
+ * thread, or the larger one it already uses (cmd->tls). 0 on failure. */
 MALI_PER_ARCH_DECL(uint64_t, cmd_tls_buffer, (struct mali_cmd_buffer *cmd, uint32_t tls_size));
+/* Reset or destroy of a command buffer that owns TLS buffers (the caller
+ * tests cmd->tls_bufs and clears cmd->tls): they go back to the device's
+ * pool. */
+MALI_PER_ARCH_DECL(void, cmd_tls_release, (struct mali_cmd_buffer *cmd));
+/* A ONE_TIME_SUBMIT command buffer that owns TLS buffers (the caller
+ * tests cmd->tls_bufs) was submitted: its TLS buffers go to
+ * the device's retired list until the queue reaches req (n words: the
+ * submit's mali_sync req), when they become free again. */
+MALI_PER_ARCH_DECL(void, cmd_tls_retire,
+                   (struct mali_cmd_buffer *cmd, const uint64_t *req, unsigned n));
 
 /*
  * Transaction elimination (CRC).
@@ -651,6 +758,14 @@ enum mali_meta_fs_op {
                                 * MALI_META_QUERY_ROW), what the compute copy
                                 * writes (build_query_copy_nir); no colour
                                 * output, render target 0 only, no target. */
+   MALI_META_FS_RESOLVE,       /* inside the area, the multisampled texture 0
+                                * (1 << ms_log2 samples) at the fragment's
+                                * position + copy_delta resolved: colour by
+                                * the average (float and normalized
+                                * formats) or sample 0 (integer), depth and
+                                * stencil by z_mode / s_mode; outside,
+                                * texture 1 (the target itself). Render
+                                * target 0, depth or stencil. */
 };
 
 /* MALI_META_FS_QUERY: queries per row of the pass. */
@@ -673,6 +788,15 @@ struct mali_meta_fs_key {
     * an AFBC target is written in (dst) or an AFBC source read in (src). */
    uint8_t copy_dst_fmt, copy_src_fmt;
    uint8_t query_reports;      /* QUERY: 64-bit counters summed per query */
+   /* COPY, COPY_OUT, STORE: raw surface offsets in 64 bits, as
+    * mali_meta_copy_key::wide. */
+   uint8_t copy_wide;
+   /* log2 of the samples of the textures LOAD and CLEAR_IN_AREA read (0:
+    * single-sampled). With samples the shader runs per sample and fetches
+    * its own sample. */
+   uint8_t ms_log2;
+   /* RESOLVE of depth and of stencil: the VkResolveModeFlagBits. */
+   uint8_t z_mode, s_mode;
 };
 
 /*
@@ -750,15 +874,28 @@ struct mali_meta_fs_push {
 
 /* The compiled shader for a key, cached for the device's lifetime. NULL on
  * failure (the command buffer gets VK_ERROR_OUT_OF_DEVICE_MEMORY). */
+/* A resolve pass (mali_cmd_image.c): the multisampled `src` resolved into
+ * `dst` (dst->mode for depth and stencil; colour by its format) over
+ * `area` of dst, `layers` layers, src read at dst's position + (dx, dy).
+ * aspect: which of colour, depth or stencil. */
+MALI_PER_ARCH_DECL(void, cmd_resolve_pass,
+                   (struct mali_cmd_buffer *cmd, VkImageAspectFlagBits aspect,
+                    const struct mali_fb_resolve *src, const struct mali_fb_resolve *dst,
+                    const VkRect2D *area, int32_t dx, int32_t dy, uint32_t layers));
+
+/* The NIR of an internal fragment shader, before the driver's lowering
+ * (for tests). */
+MALI_PER_ARCH_DECL(struct nir_shader *, meta_fs_nir,
+                   (struct mali_device *dev, const struct mali_meta_fs_key *key));
 MALI_PER_ARCH_DECL(const struct mali_shader *, meta_fs_get,
                    (struct mali_cmd_buffer *cmd, const struct mali_meta_fs_key *key));
 MALI_PER_ARCH_DECL(void, meta_gfx_finish, (struct mali_device *dev));
 
 /*
  * Raw block copies between image planes and buffers (mali_cmd_image.c),
- * one invocation per texel block of 2^elem_log2 bytes. A surface is
- * addressed as linear rows or as u-interleaved tiles of 2^tile_shift
- * blocks square (pan_tiling.c's layout; tile_shift 0 is linear).
+ * compute shaders over the blocks of the copy. A surface is addressed as
+ * linear rows or as u-interleaved tiles of 2^tile_shift blocks square
+ * (pan_tiling.c's layout; tile_shift 0 is linear).
  */
 struct mali_meta_copy_push {
    uint64_t src, dst;
@@ -771,33 +908,73 @@ struct mali_meta_copy_push {
 
 #define MALI_META_COPY_WG 8
 
-MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_get,
-                   (struct mali_cmd_buffer *cmd, unsigned elem_log2));
+enum mali_meta_copy_kind {
+   /* One block per invocation, read raw from memory. */
+   MALI_META_COPY_RAW,
+   /* Linear -> u-interleaved (tile shift 4), one 4x4 group of blocks per
+    * invocation, blocks of 1, 2 or 4 bytes. The 16 blocks of an aligned
+    * 4x4 group are contiguous in a u-interleaved tile, so each invocation
+    * stores them with one to four 16-byte stores. width and height in the
+    * push are in groups; dst_x and dst_y must be multiples of 4. */
+   MALI_META_COPY_QUAD,
+   /* One block per invocation, read through texture 0 (a 2D array of the
+    * copied layers) at (src_x + x, src_y + y, z): for AFBC sources, which
+    * have no raw addressing. v9 and later read it in the uint format of
+    * the block size; v7 reads it in the copy format `fmt` (not RAW) and
+    * packs it into the block's bits, because v7 cannot read an AFBC plane
+    * in the uint format of its block size. */
+   MALI_META_COPY_TEX,
+   /* TEX into a linear destination (dst_tile_shift 0), four blocks of a
+    * row per invocation: blocks 4x to 4x + 3. width in the push is still
+    * in blocks; a row whose width is not a multiple of 4 ends in an
+    * invocation that stores fewer. */
+   MALI_META_COPY_TEX_X4,
+   MALI_META_COPY_KIND_COUNT,
+};
+
+struct mali_meta_copy_key {
+   uint8_t kind;        /* enum mali_meta_copy_kind */
+   uint8_t elem_log2;   /* log2 of the block size in bytes; v7 TEX, TEX_X4: unused */
+   uint8_t fmt;         /* v7 TEX, TEX_X4: enum mali_meta_copy_fmt; else RAW */
+   /* Surface offsets in 64 bits. Without it they are computed in 32 bits,
+    * which the caller has checked with mali_meta_offsets_fit32. */
+   uint8_t wide;
+};
 
 /*
- * The raw copy from a linear surface into a u-interleaved one (tile shift
- * 4), one invocation per 4x4 group of blocks, for blocks of 1, 2 or 4
- * bytes. The 16 blocks of an aligned 4x4 group are contiguous in a
- * u-interleaved tile, so each invocation stores them with one to four
- * 16-byte stores. width and height in the push are in groups; dst_x and
- * dst_y must be multiples of 4.
+ * One past the last byte, counted from block (0, 0) of the first layer,
+ * that blocks [x, x + w) x [y, y + h) of layers [0, layers) of a surface
+ * reach as the copy shaders address it. For a u-interleaved surface the
+ * last tile is counted whole. w, h and layers are not 0.
  */
-MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_quad_get,
-                   (struct mali_cmd_buffer *cmd, unsigned elem_log2));
+static inline uint64_t
+mali_meta_surface_end(uint64_t layer_stride, uint32_t row_stride, uint32_t tile_shift,
+                      unsigned elem, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                      uint32_t layers)
+{
+   const uint64_t tx = ((uint64_t)x + w - 1) >> tile_shift;
+   const uint64_t ty = ((uint64_t)y + h - 1) >> tile_shift;
+   return ty * row_stride + ((tx + 1) << (2 * tile_shift)) * elem +
+          (uint64_t)(layers - 1) * layer_stride;
+}
 
-#if !defined(PAN_ARCH) || PAN_ARCH >= 9
-/* The same copy with the source read through texture 0 (a 2D array of the
- * copied layers, in the uint format of the block size) at (src_x + x,
- * src_y + y, z): for AFBC sources, which have no raw addressing. */
-MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_tex_get,
-                   (struct mali_cmd_buffer *cmd, unsigned elem_log2));
-#else
-/* v7: the same copy with the source, an AFBC plane, read through texture 0
- * in the copy format `fmt` (not RAW) and packed into the block's bits.
- * v7 cannot read an AFBC plane in the uint format of its block size. */
-MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_tex_fmt_get,
-                   (struct mali_cmd_buffer *cmd, enum mali_meta_copy_fmt fmt));
-#endif
+/* Whether a surface ending at `end` (mali_meta_surface_end) has every
+ * offset, and every partial sum of one, below 2^32: the copy shaders may
+ * then compute them in 32 bits. Allocations reach 8 GiB, so a copy can
+ * span more. */
+static inline bool
+mali_meta_offsets_fit32(uint64_t end)
+{
+   return end <= (UINT64_C(1) << 32);
+}
+
+/* The copy shader for a key, cached for the device's lifetime. NULL on
+ * failure (the command buffer gets VK_ERROR_OUT_OF_DEVICE_MEMORY). */
+MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_shader,
+                   (struct mali_cmd_buffer *cmd, const struct mali_meta_copy_key *key));
+/* Its NIR, before the driver's lowering. */
+MALI_PER_ARCH_DECL(struct nir_shader *, meta_copy_nir,
+                   (struct mali_device *dev, const struct mali_meta_copy_key *key));
 
 /* Frame shader Draw descriptors of a framebuffer descriptor: colour preload,
  * depth/stencil preload, post-frame (panvk's slots 0, 1, 2). On v7 every

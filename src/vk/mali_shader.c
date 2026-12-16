@@ -201,28 +201,36 @@ lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_load_base_instance:
       val = load_sysval(b, graphics, bit_size, vs.base_instance);
       break;
-#if PAN_ARCH < 9
+#if PAN_ARCH < 10
+   /* The job manager has no draw ID register: the draw sets it (v7, v9).
+    * v10 and later read the one RUN_IDVS names. */
    case nir_intrinsic_load_draw_id:
       val = load_sysval(b, graphics, bit_size, draw_id);
       break;
 #endif
-   case nir_intrinsic_load_noperspective_varyings_pan:
-      val = load_sysval(b, graphics, bit_size, vs.noperspective_varyings);
+#if PAN_ARCH < 10
+   case nir_intrinsic_load_view_index:
+      /* The job manager draws a multiview draw once per view, each time
+       * into its view's layer, and sets the view index as a system value
+       * for every stage (panvk's job-manager path). */
+      if (!ctx->state || !ctx->state->mv || ctx->state->mv->view_mask == 0)
+         val = nir_imm_zero(b, 1, 32);
+      else
+         val = load_sysval(b, graphics, bit_size, view_index);
       break;
+#endif
 #if PAN_ARCH < 9
    case nir_intrinsic_load_raw_vertex_offset:
       /* gl_VertexIndex = raw vertex id + this (pan_nir_lower_vertex_id). */
       val = load_sysval(b, graphics, bit_size, vs.raw_vertex_offset);
       break;
-   case nir_intrinsic_load_view_index:
    case nir_intrinsic_load_layer_id:
-      /* v7 has no frame argument; panvk draws once per layer and passes the
-       * layer as a sysval. Multiview is refused at compile time and a
-       * layered pass is drawn into layer 0 only (mali_jm_cmd_draw_v7.c),
-       * so both are 0. */
+      /* v7 has no frame argument, and no v7 shader writes a layer: a
+       * layered pass draws into layer 0 only (mali_jm_cmd_draw_v7.c). */
       val = nir_imm_zero(b, 1, 32);
       break;
 #else
+#if PAN_ARCH >= 10
    case nir_intrinsic_load_view_index:
       if (!ctx->state || !ctx->state->mv || ctx->state->mv->view_mask == 0) {
          val = nir_imm_zero(b, 1, 32);
@@ -233,6 +241,7 @@ lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (b->shader->info.stage == MESA_SHADER_VERTEX)
          return false;
       FALLTHROUGH;
+#endif
    case nir_intrinsic_load_layer_id:
       val = nir_extract_u8_imm(b, nir_u2u32(b, nir_load_frame_arg_pan(b)), 0);
       break;
@@ -242,13 +251,13 @@ lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       break;
 #if MALI_WITH_POLY && PAN_ARCH >= 10
    case nir_intrinsic_load_vertex_param_buffer_poly:
-      val = load_sysval(b, graphics, 64, poly.vertex_params);
+      val = load_sysval(b, graphics, 64, draw.poly.vertex_params);
       break;
    case nir_intrinsic_load_geometry_param_buffer_poly:
-      val = load_sysval(b, graphics, 64, poly.geometry_params);
+      val = load_sysval(b, graphics, 64, draw.poly.geometry_params);
       break;
    case nir_intrinsic_load_tess_param_buffer_poly:
-      val = load_sysval(b, graphics, 64, poly.tess_params);
+      val = load_sysval(b, graphics, 64, draw.poly.tess_params);
       break;
    case nir_intrinsic_load_provoking_last:
       val = load_sysval(b, graphics, bit_size, vs.provoking_last);
@@ -258,7 +267,7 @@ lower_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       val = nir_imm_int64(b, PAN_SHADER_OOB_ADDRESS);
       break;
    case nir_intrinsic_load_input_topology_poly: {
-      nir_def *p = load_sysval(b, graphics, 64, poly.geometry_params);
+      nir_def *p = load_sysval(b, graphics, 64, draw.poly.geometry_params);
       val = nir_load_global(b, 1, 32,
                             nir_iadd_imm(b, p, offsetof(struct poly_geometry_params,
                                                         input_topology)),
@@ -1284,6 +1293,25 @@ clamp_private_array_idx(nir_builder *b, nir_instr *instr, UNUSED void *data)
    return true;
 }
 
+#if PAN_ARCH < 9
+/* robustImageAccess on v7: the storage image accesses nir_lower_robust_access
+ * bounds-checks (in deref form, before the descriptor lowering). */
+static bool
+is_robust_image_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      /* Buffer images go through the texel buffer's own size. */
+      return nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF;
+   default:
+      return false;
+   }
+}
+#endif
+
 static bool
 layout_check_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -1346,6 +1374,12 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
    NIR_PASS(_, nir, nir_opt_access, &access_options);
 
 #if PAN_ARCH < 9
+   if (rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT) {
+      /* robustImageAccess: out-of-bounds storage image accesses are
+       * checked in the shader (the hardware alone lost the device). */
+      NIR_PASS(_, nir, nir_lower_robust_access, is_robust_image_intr, NULL);
+   }
+
    /* Bifrost reads a multisampled storage image as a 3D one, samples
     * folded into Z. Before the descriptor lowering, which lowers the
     * sample count query this adds (panvk_lower_nir). */
@@ -2425,7 +2459,8 @@ v7_vec4_load_align(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static VkResult
 compile_nir(struct mali_device *dev, nir_shader *nir,
             const struct pan_compile_inputs *compile_inputs,
-            const struct vk_graphics_pipeline_state *state, struct mali_shader *s)
+            const struct vk_graphics_pipeline_state *state, uint32_t noperspective,
+            struct mali_shader *s)
 {
    struct pan_compile_inputs inputs = *compile_inputs;
 
@@ -2441,6 +2476,14 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, v7_vec4_load_align, nir_metadata_all, NULL);
 #endif
    pan_postprocess_nir(nir, &inputs, &s->info);
+
+   /* pan_nir_lower_noperspective_vs multiplies each generic output by W
+    * where the fragment shader's mask has its bit. With the mask a
+    * constant, the multiply and select fold away for the bits that are
+    * clear (all of them for most fragment shaders). */
+   if (nir->info.stage == MESA_SHADER_VERTEX)
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_noperspective_varyings_pan,
+               noperspective);
 
    struct lower_sysvals_ctx ctx = { .state = state };
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sysvals,
@@ -3038,15 +3081,12 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       if (result != VK_SUCCESS)
          goto fail;
 
+#if PAN_ARCH >= 10
+      /* The v10+ tiler draws a primitive into every view of its view mask
+       * from one vertex shader run that writes a position per view. v7 and
+       * v9 draw once per view instead, with the view index as a system
+       * value. */
       if (inputs.view_mask) {
-#if PAN_ARCH < 10
-         /* The lowering below relies on the v10+ tiler's view mask; v7 and
-          * v9 would need a draw per view (panvk's pre-v10 path), which the
-          * job-manager back half does not do. ARMSX2 has no multiview. */
-         result = vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                            "multiview pipelines are not supported on v" NIR_STRINGIZE(PAN_ARCH));
-         goto fail;
-#endif
          nir_lower_multiview_options mv = {
             .view_mask = inputs.view_mask,
             .allowed_per_view_outputs = ~0,
@@ -3063,6 +3103,7 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
          NIR_PASS(_, nir, nir_lower_global_vars_to_local);
          NIR_PASS(_, nir, nir_split_var_copies);
       }
+#endif
 
 #if PAN_ARCH >= 10
       s->vs.viewport_index = lower_viewport_index_vs(nir);
@@ -3087,7 +3128,7 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       s->vs.clip_distances = nir->info.clip_distance_array_size;
       lower_cull_distance_vs(nir);
 
-      pan_varying_collect_formats(&varying_layout, nir, inputs.arch);
+      pan_varying_collect_formats(&varying_layout, nir, inputs.arch, false);
       pan_build_varying_layout_compact(&varying_layout, nir, inputs.arch);
       inputs.varying_layout = &varying_layout;
       break;
@@ -3180,7 +3221,8 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
        * (lower_sysvals). */
       const bool atest = fs_needs_atest(nir, state, s->fs.input_attachment_read, info->meta);
       s->fs.no_atest = !atest;
-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, !atest, 0);
+      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, !atest, inputs.arch,
+               inputs.model, 0);
 #if PAN_ARCH < 9
       if (nir_shader_intrinsics_pass(nir, drop_unmapped_color_output,
                                      nir_metadata_control_flow, (void *)state))
@@ -3224,7 +3266,7 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       goto fail;
    }
 
-   result = compile_nir(dev, nir, &inputs, state, s);
+   result = compile_nir(dev, nir, &inputs, state, info->noperspective, s);
    if (result != VK_SUCCESS)
       goto fail;
 
@@ -3288,6 +3330,61 @@ fail:
  * kept for a geometry shader whose counts are not static, which the
  * rasterization shader reads.
  */
+
+/*
+ * 16-bit inputs and outputs that pass through memory (a vertex shader's
+ * outputs before a geometry or tessellation stage, a control shader's
+ * inputs and outputs, a geometry or evaluation shader's inputs), widened
+ * to 32 bits before libpoly lowers them. libpoly gives each component a
+ * 4-byte slot but stores and loads a 16-bit vector packed from its first
+ * component's slot, so a store and a load that split the components
+ * differently would not meet. The bits go through unchanged: u2u32 on the
+ * store, a 32-bit load and u2u16 on the load. The fused paths take the
+ * widened shaders too (they read and write 32-bit slots only).
+ */
+struct widen_io16 {
+   bool inputs, outputs;
+};
+
+static bool
+widen_io16_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct widen_io16 *w = data;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+      if (!w->outputs || nir_src_bit_size(intr->src[0]) != 16)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[0], nir_u2u32(b, intr->src[0].ssa));
+      nir_intrinsic_set_src_type(intr, nir_type_uint32);
+      return true;
+   case nir_intrinsic_load_output:
+   case nir_intrinsic_load_per_vertex_output:
+      if (!w->outputs || intr->def.bit_size != 16)
+         return false;
+      break;
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_per_vertex_input:
+      if (!w->inputs || intr->def.bit_size != 16)
+         return false;
+      break;
+   default:
+      return false;
+   }
+   intr->def.bit_size = 32;
+   nir_intrinsic_set_dest_type(intr, nir_type_uint32);
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def_rewrite_uses_after(&intr->def, nir_u2u16(b, &intr->def));
+   return true;
+}
+
+static void
+widen_io16(nir_shader *nir, bool inputs, bool outputs)
+{
+   struct widen_io16 w = {.inputs = inputs, .outputs = outputs};
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_io16_instr, nir_metadata_control_flow, &w);
+}
 
 /* Wraps the shader's body in "if (global invocation id.x < limit)": the
  * grid of a compute job is whole workgroups. */
@@ -3553,7 +3650,7 @@ gs_variant(struct mali_device *dev, const struct mali_shader_compile_info *info,
       gather_vs_info(nir);
       uint64_t written = nir->info.outputs_written;
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, renumber_output, nir_metadata_all, &written);
-      pan_varying_collect_formats(&varying_layout, nir, inputs.arch);
+      pan_varying_collect_formats(&varying_layout, nir, inputs.arch, false);
       pan_build_varying_layout_compact(&varying_layout, nir, inputs.arch);
       inputs.varying_layout = &varying_layout;
    }
@@ -3561,7 +3658,7 @@ gs_variant(struct mali_device *dev, const struct mali_shader_compile_info *info,
     * load_attr_pan has no offset source, which nir_shader_gather_info
     * expects of an input load. */
 
-   VkResult result = compile_nir(dev, nir, &inputs, info->state, s);
+   VkResult result = compile_nir(dev, nir, &inputs, info->state, info->noperspective, s);
    ralloc_free(nir);
    if (result == VK_SUCCESS)
       result = shader_upload(dev, s);
@@ -3896,8 +3993,10 @@ fused_gs_rast(struct mali_device *dev, const nir_shader *gs_in, const nir_shader
    st.found = nir_local_variable_create(impl, glsl_bool_type(), "found");
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
-   /* The draw has no vertex offset (draw_gs): vertex 0 up. */
-   nir_def *raw = nir_load_vertex_id(&b);
+   /* The draw's vertex offset is the application's first vertex (draw_gs),
+    * which the vertex shader's index adds back (fused_vertex_id): the
+    * draw's own vertices count from 0. */
+   nir_def *raw = nir_isub(&b, nir_load_vertex_id(&b), nir_load_first_vertex(&b));
    const unsigned slots = per_prim * corners;
    st.prim = nir_udiv_imm(&b, raw, slots);
    nir_def *c = nir_umod_imm(&b, raw, slots);
@@ -3979,39 +4078,22 @@ fused_gs_rast(struct mali_device *dev, const nir_shader *gs_in, const nir_shader
    return r;
 }
 
-VkResult
-MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
-                                 const struct mali_shader_compile_info *vs_info,
-                                 const struct mali_shader_compile_info *gs_info,
-                                 const blake3_hash key, struct mali_gs_shaders *out)
+/* The geometry shader's part of shader_compile_gs, after its input stage
+ * (the vertex shader, or the evaluation shader after tessellation) was
+ * lowered to the compute shader vs, which stores its outputs to memory;
+ * vs_inputs: that stage before, for the fused form (NULL: none). The
+ * compute shader is variant vs_index of key. Consumes vs, vs_inputs and
+ * gs_info->nir. */
+static VkResult
+compile_gs(struct mali_device *dev, nir_shader *vs, struct mali_shader_desc_info vs_desc,
+           nir_shader *vs_inputs, const struct mali_shader_compile_info *vs_info,
+           unsigned vs_index, const struct mali_shader_compile_info *gs_info,
+           const blake3_hash key, struct mali_gs_shaders *out)
 {
-   nir_shader *vs = vs_info->nir, *gs = gs_info->nir;
+   nir_shader *gs = gs_info->nir;
    nir_shader *count = NULL, *rast = NULL, *pre_gs = NULL;
    VkResult result;
-   memset(out, 0, sizeof(*out));
-
-   /* The vertex shader, as a vertex shader would be lowered, then to
-    * compute: its outputs stored to memory, its ids from the grid. */
-   struct mali_shader_desc_info vs_desc = {.driver_table_prefix = MALI_MAX_VS_ATTRIBS};
-   struct mali_shader tmp = {0};
-   tmp.desc = vs_desc;
-   result = lower_nir(dev, vs, vs_info, &tmp, false);
-   if (result != VK_SUCCESS)
-      goto fail;
-   vs_desc = tmp.desc;
-   nir_foreach_shader_in_variable(var, vs)
-      var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
-   nir_assign_io_var_locations(vs, nir_var_shader_out);
-   lower_nir_io(vs, false);
-   NIR_PASS(_, vs, nir_opt_constant_folding);
-   nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
-   out->vs_outputs = vs->info.outputs_written;
-   NIR_PASS(_, vs, pan_nir_lower_vs_inputs);
-   nir_shader *vs_inputs = nir_shader_clone(NULL, vs);
-   NIR_PASS(_, vs, poly_nir_lower_vs_before_gs);
-   NIR_PASS(_, vs, nir_shader_intrinsics_pass, lower_sw_vs_ids, nir_metadata_control_flow, NULL);
-   guard_invocations(vs, vs_vertices_per_instance);
-   as_compute(dev, vs);
+   struct mali_shader tmp;
 
    /* The geometry shader, lowered as a vertex shader would be (descriptors
     * at the vertex shader's table prefix, so the rasterization shader takes
@@ -4026,11 +4108,12 @@ MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
    nir_assign_io_var_locations(gs, nir_var_shader_in);
    nir_assign_io_var_locations(gs, nir_var_shader_out);
    lower_nir_io(gs, false);
+   widen_io16(gs, true, false);
    NIR_PASS(_, gs, nir_opt_constant_folding);
    nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
 
    /* One draw, if the shaders allow it. */
-   nir_shader *fused = fused_gs_rast(dev, gs, vs_inputs, out);
+   nir_shader *fused = vs_inputs ? fused_gs_rast(dev, gs, vs_inputs, out) : NULL;
    ralloc_free(vs_inputs);
    if (fused) {
       ralloc_free(vs);
@@ -4057,7 +4140,7 @@ MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
    }
    rast->options = MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_VERTEX);
 
-   result = gs_variant(dev, vs_info, key, 0, MESA_SHADER_COMPUTE, vs, &vs_desc, &out->sw_vs);
+   result = gs_variant(dev, vs_info, key, vs_index, MESA_SHADER_COMPUTE, vs, &vs_desc, &out->sw_vs);
    vs = NULL;
    if (result == VK_SUCCESS)
       result = gs_variant(dev, gs_info, key, 1, MESA_SHADER_COMPUTE, gs, &gs_desc, &out->main);
@@ -4080,6 +4163,47 @@ fail:
    ralloc_free(pre_gs);
    MALI_PER_ARCH(gs_shaders_unref)(dev, out);
    return result;
+}
+
+
+VkResult
+MALI_PER_ARCH(shader_compile_gs)(struct mali_device *dev,
+                                 const struct mali_shader_compile_info *vs_info,
+                                 const struct mali_shader_compile_info *gs_info,
+                                 const blake3_hash key, struct mali_gs_shaders *out)
+{
+   nir_shader *vs = vs_info->nir;
+   VkResult result;
+   memset(out, 0, sizeof(*out));
+
+   /* The vertex shader, as a vertex shader would be lowered, then to
+    * compute: its outputs stored to memory, its ids from the grid. */
+   struct mali_shader_desc_info vs_desc = {.driver_table_prefix = MALI_MAX_VS_ATTRIBS};
+   struct mali_shader tmp = {0};
+   tmp.desc = vs_desc;
+   result = lower_nir(dev, vs, vs_info, &tmp, false);
+   if (result != VK_SUCCESS) {
+      ralloc_free(vs);
+      ralloc_free(gs_info->nir);
+      return result;
+   }
+   vs_desc = tmp.desc;
+   nir_foreach_shader_in_variable(var, vs)
+      var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
+   nir_assign_io_var_locations(vs, nir_var_shader_out);
+   lower_nir_io(vs, false);
+   widen_io16(vs, false, true);
+   NIR_PASS(_, vs, nir_opt_constant_folding);
+   nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
+   out->vs_outputs = vs->info.outputs_written;
+   NIR_PASS(_, vs, pan_nir_lower_vs_inputs);
+   nir_shader *vs_inputs = nir_shader_clone(NULL, vs);
+   NIR_PASS(_, vs, poly_nir_lower_vs_before_gs);
+   NIR_PASS(_, vs, nir_shader_intrinsics_pass, lower_sw_vs_ids, nir_metadata_control_flow, NULL);
+   guard_invocations(vs, vs_vertices_per_instance);
+   as_compute(dev, vs);
+
+   return compile_gs(dev, vs, vs_desc, vs_inputs, vs_info, 0, gs_info, key, out);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -4113,6 +4237,7 @@ sw_vs_lower(struct mali_device *dev, const struct mali_shader_compile_info *info
       var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
    nir_assign_io_var_locations(vs, nir_var_shader_out);
    lower_nir_io(vs, false);
+   widen_io16(vs, false, true);
    NIR_PASS(_, vs, nir_opt_constant_folding);
    nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
    *outputs = vs->info.outputs_written;
@@ -4143,6 +4268,8 @@ tess_stage_lower(struct mali_device *dev, const struct mali_shader_compile_info 
    nir_assign_io_var_locations(nir, nir_var_shader_in);
    nir_assign_io_var_locations(nir, nir_var_shader_out);
    lower_nir_io(nir, false);
+   /* An evaluation shader's outputs are the draw's varyings. */
+   widen_io16(nir, true, nir->info.stage == MESA_SHADER_TESS_CTRL);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    return VK_SUCCESS;
@@ -4278,14 +4405,21 @@ fuse_vs_tcs(nir_shader *tcs, const nir_shader *vs_in, unsigned n_in)
    return true;
 }
 
-VkResult
-MALI_PER_ARCH(shader_compile_tess)(struct mali_device *dev,
-                                   const struct mali_shader_compile_info *vs_info,
-                                   const struct mali_shader_compile_info *tcs_info,
-                                   const struct mali_shader_compile_info *tes_info,
-                                   const blake3_hash key, struct mali_tess_shaders *out)
+/* shader_compile_tess, and with gs_info shader_compile_tess_gs: then the
+ * evaluation shader is lowered as a vertex shader before a geometry shader
+ * (libpoly's tessellation-as-compute: its vertex is the tessellator's
+ * index, its outputs go to memory), out->tes stays NULL and the geometry
+ * shader's part (compile_gs) fills gs_out, with the evaluation shader as
+ * its compute "vertex shader", variant 6. */
+static VkResult
+compile_tess(struct mali_device *dev, const struct mali_shader_compile_info *vs_info,
+             const struct mali_shader_compile_info *tcs_info,
+             const struct mali_shader_compile_info *tes_info,
+             const struct mali_shader_compile_info *gs_info, const blake3_hash key,
+             struct mali_tess_shaders *out, struct mali_gs_shaders *gs_out)
 {
    nir_shader *vs = vs_info->nir, *tcs = tcs_info->nir, *tes = tes_info->nir;
+   nir_shader *gs = gs_info ? gs_info->nir : NULL;
    nir_shader *vs_inputs = NULL;
    struct mali_shader_desc_info vs_desc, tcs_desc, tes_desc;
    VkResult result;
@@ -4338,8 +4472,24 @@ MALI_PER_ARCH(shader_compile_tess)(struct mali_device *dev,
       out->const_levels = lv.ok && (lv.written & need) == need;
       memcpy(out->levels, lv.v, sizeof(out->levels));
    }
-   NIR_PASS(_, tes, poly_nir_lower_tes, true);
-   tes->options = MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_VERTEX);
+   if (gs_info) {
+      /* Its outputs pass through memory, as a vertex shader's before a
+       * geometry shader (sw_vs_lower). */
+      widen_io16(tes, false, true);
+      tes->info.next_stage = MESA_SHADER_GEOMETRY;
+      NIR_PASS(_, tes, poly_nir_lower_tes, false);
+      nir_shader_gather_info(tes, nir_shader_get_entrypoint(tes));
+      memset(gs_out, 0, sizeof(*gs_out));
+      gs_out->vs_outputs = tes->info.outputs_written;
+      NIR_PASS(_, tes, poly_nir_lower_vs_before_gs);
+      NIR_PASS(_, tes, nir_shader_intrinsics_pass, lower_sw_vs_ids, nir_metadata_control_flow,
+               NULL);
+      guard_invocations(tes, vs_vertices_per_instance);
+      as_compute(dev, tes);
+   } else {
+      NIR_PASS(_, tes, poly_nir_lower_tes, true);
+      tes->options = MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_VERTEX);
+   }
 
    result = VK_SUCCESS;
    if (vs)
@@ -4348,20 +4498,50 @@ MALI_PER_ARCH(shader_compile_tess)(struct mali_device *dev,
    if (result == VK_SUCCESS)
       result = gs_variant(dev, tcs_info, key, 4, MESA_SHADER_COMPUTE, tcs, &tcs_desc, &out->tcs);
    tcs = NULL;
-   if (result == VK_SUCCESS)
+   if (result == VK_SUCCESS && !gs_info)
       result = gs_variant(dev, tes_info, key, 5, MESA_SHADER_VERTEX, tes, &tes_desc, &out->tes);
-   tes = NULL;
+   if (!gs_info)
+      tes = NULL;
    if (result != VK_SUCCESS)
       goto fail;
+   if (gs_info) {
+      result = compile_gs(dev, tes, tes_desc, NULL, tes_info, 6, gs_info, key, gs_out);
+      tes = gs = NULL;
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
    return VK_SUCCESS;
 
 fail:
    ralloc_free(vs);
    ralloc_free(tcs);
    ralloc_free(tes);
+   ralloc_free(gs);
    ralloc_free(vs_inputs);
    MALI_PER_ARCH(tess_shaders_unref)(dev, out);
    return result;
+}
+
+VkResult
+MALI_PER_ARCH(shader_compile_tess)(struct mali_device *dev,
+                                   const struct mali_shader_compile_info *vs_info,
+                                   const struct mali_shader_compile_info *tcs_info,
+                                   const struct mali_shader_compile_info *tes_info,
+                                   const blake3_hash key, struct mali_tess_shaders *out)
+{
+   return compile_tess(dev, vs_info, tcs_info, tes_info, NULL, key, out, NULL);
+}
+
+VkResult
+MALI_PER_ARCH(shader_compile_tess_gs)(struct mali_device *dev,
+                                      const struct mali_shader_compile_info *vs_info,
+                                      const struct mali_shader_compile_info *tcs_info,
+                                      const struct mali_shader_compile_info *tes_info,
+                                      const struct mali_shader_compile_info *gs_info,
+                                      const blake3_hash key, struct mali_tess_shaders *out,
+                                      struct mali_gs_shaders *gs_out)
+{
+   return compile_tess(dev, vs_info, tcs_info, tes_info, gs_info, key, out, gs_out);
 }
 
 void

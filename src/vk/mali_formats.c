@@ -135,6 +135,13 @@ mali_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkForma
          p3->linearTilingFeatures = features2(format, linear);
          p3->optimalTilingFeatures = features2(format, optimal);
          p3->bufferFeatures = features2(format, buffer);
+         /* VK_EXT_host_image_copy (v7): any image format (mali_host_copy.c). */
+         if (pdev->vk.supported_features.hostImageCopy) {
+            if (p3->linearTilingFeatures)
+               p3->linearTilingFeatures |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+            if (p3->optimalTilingFeatures)
+               p3->optimalTilingFeatures |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+         }
          break;
       }
       case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT: {
@@ -214,6 +221,9 @@ image_format_properties(const struct mali_physical_device *pdev,
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
    if (!feat)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+       !pdev->vk.supported_features.hostImageCopy)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    const struct vk_properties *lim = &pdev->vk.properties;
@@ -295,11 +305,11 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    /*
     * Two external handle types:
     *
-    * - Android's hardware buffer, only for what the Android loader asks
-    *   before it allocates swapchain buffers: their gralloc usage
-    *   (mali_wsi_ahb_usage). The image itself is created with a
-    *   VkNativeBufferANDROID, not by importing the hardware buffer, so
-    *   nothing is importable or exportable.
+    * - Android's hardware buffer: the gralloc usage (mali_wsi_ahb_usage),
+    *   which the Android loader asks before it allocates swapchain
+    *   buffers, and for a format with an AHardwareBuffer equivalent
+    *   (mali_ahb_format) import and export of a dedicated image's memory:
+    *   a linear buffer, laid out from the buffer (mali_android.c).
     * - dma-buf (not on Android), importable into a 2D linear image (linear
     *   tiling or DRM_FORMAT_MOD_LINEAR), not exportable: we cannot allocate
     *   memory another process can open.
@@ -347,7 +357,15 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES: {
          VkExternalImageFormatProperties *e = ext;
          e->externalMemoryProperties = (VkExternalMemoryProperties){
-            .externalMemoryFeatures = dmabuf ? VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT : 0,
+            .externalMemoryFeatures =
+               dmabuf ? VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT :
+               ahb && mali_ahb_format(pInfo->format) ?
+                        VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
+                           VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                           VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT :
+                        0,
+            .exportFromImportedHandleTypes =
+               ahb && mali_ahb_format(pInfo->format) ? handle_type : 0,
             .compatibleHandleTypes = handle_type,
          };
          break;
@@ -355,6 +373,22 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID: {
          VkAndroidHardwareBufferUsageANDROID *u = ext;
          u->androidHardwareBufferUsage = ahb_usage;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY: {
+         /* HOST_TRANSFER keeps an image out of AFBC (mali_image.c), so an
+          * attachment that could have been AFBC is slower to render and laid
+          * out differently. Never identical for depth/stencil: the D24
+          * padding byte is undefined and GPU copies leave it differently. */
+         VkHostImageCopyDevicePerformanceQuery *q = ext;
+         const bool could_afbc =
+            pdev->afbc && pInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+            pInfo->type == VK_IMAGE_TYPE_2D &&
+            (pInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+         q->optimalDeviceAccess = !could_afbc;
+         q->identicalMemoryLayout =
+            !could_afbc && !vk_format_is_depth_or_stencil(pInfo->format);
          break;
       }
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {
@@ -371,8 +405,8 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
 }
 
 /* Buffers: a dma-buf (not on Android) or a BLOB AHardwareBuffer (Android)
- * can be imported as a buffer's memory (mali_device_memory.c); nothing is
- * exportable. */
+ * can be imported as a buffer's memory (mali_device_memory.c); a BLOB is
+ * also exportable. */
 VKAPI_ATTR void VKAPI_CALL
 mali_GetPhysicalDeviceExternalBufferProperties(
    VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
@@ -385,8 +419,17 @@ mali_GetPhysicalDeviceExternalBufferProperties(
    const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 #endif
    const bool importable = pExternalBufferInfo->handleType == type;
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   const VkExternalMemoryFeatureFlags features =
+      VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+   const VkExternalMemoryHandleTypeFlags export_from = type;
+#else
+   const VkExternalMemoryFeatureFlags features = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+   const VkExternalMemoryHandleTypeFlags export_from = 0;
+#endif
    pExternalBufferProperties->externalMemoryProperties = (VkExternalMemoryProperties){
-      .externalMemoryFeatures = importable ? VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT : 0,
+      .externalMemoryFeatures = importable ? features : 0,
+      .exportFromImportedHandleTypes = importable ? export_from : 0,
       .compatibleHandleTypes = importable ? type : 0,
    };
 }

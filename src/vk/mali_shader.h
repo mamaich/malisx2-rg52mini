@@ -84,6 +84,24 @@ struct mali_input_attachment_info {
    uint32_t conversion;
 };
 
+/*
+ * The system values the command buffer's draw state holds as they are
+ * (mali_gfx_draw_state::sysvals); the draw copies them in one piece
+ * (mali_cmd_state.h mali_gfx_fill_sysvals).
+ */
+struct mali_gfx_draw_sysvals {
+   /* Geometry shaders (mali_gs.c): the draw's libpoly parameter blocks
+    * (struct poly_vertex_params, poly_geometry_params, poly_tess_params). */
+   struct {
+      mali_aligned_u64 vertex_params;
+      mali_aligned_u64 geometry_params;
+      mali_aligned_u64 tess_params;
+   } poly;
+   /* Unused. Without it the struct is 24 bytes and the draw takes more
+    * host instructions: 5 a draw on v7, 1 on v10 and v11. */
+   uint32_t spare[2];
+} __attribute__((aligned(8)));
+
 struct mali_graphics_sysvals {
    /* Blend constants first: blend shaders read them from FAU 0-1 whatever
     * the fragment shader's packing. */
@@ -101,12 +119,10 @@ struct mali_graphics_sysvals {
    struct {
       int32_t first_vertex;
       int32_t base_instance;
-      uint32_t noperspective_varyings;
       /* v7: what the vertex shader adds to the raw vertex id to get
        * gl_VertexIndex (pan_nir_lower_vertex_id): firstVertex, or the
        * smallest index plus vertexOffset for an indexed draw, as in the
-       * Draw descriptor's offset_start. It fills padding, so the other
-       * words keep their offsets. */
+       * Draw descriptor's offset_start. */
       int32_t raw_vertex_offset;
       /* The viewport the draw is drawn into on this pass, for a pipeline
        * whose vertex shader writes gl_ViewportIndex (mali_shader.c,
@@ -134,17 +150,14 @@ struct mali_graphics_sysvals {
     * bitmask (bit = raw vertex id), 0 when every vertex in the range is
     * referenced (mali_shader.c v7_guard_vs_stores). */
    mali_aligned_u64 vs_ref_mask;
-   /* v7: DrawIndex, the draw's index in a multi-draw indirect (0 for a
-    * direct draw). */
+   /* v7, v9: DrawIndex, the draw's index in a multi-draw indirect (0 for
+    * a direct draw). */
    uint32_t draw_id;
-   uint32_t _pad_draw_id;
-   /* Geometry shaders (mali_gs.c): the draw's libpoly parameter blocks
-    * (struct poly_vertex_params, poly_geometry_params, poly_tess_params). */
-   struct {
-      mali_aligned_u64 vertex_params;
-      mali_aligned_u64 geometry_params;
-      mali_aligned_u64 tess_params;
-   } poly;
+   /* v7, v9: gl_ViewIndex in every stage of a multiview pipeline. The
+    * job manager draws once per view and sets it (mali_jm_cmd_draw.c,
+    * mali_jm_cmd_draw_v7.c); 0 outside multiview. */
+   uint32_t view_index;
+   struct mali_gfx_draw_sysvals draw;
 } __attribute__((aligned(8)));
 
 static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==
@@ -602,6 +615,13 @@ struct mali_shader_compile_info {
     * distances, mali_shader.c "Clip distances"). */
    const struct pan_varying_layout *vs_varying_layout;
    uint32_t vs_clip_distances;
+   /* The stage that feeds the rasterizer (vertex shader, or a geometry or
+    * tessellation pipeline's rasterization shader): the generic varyings
+    * the fragment shader interpolates without perspective (bit n is
+    * VARYING_SLOT_VAR0 + n, pan_nir_collect_noperspective_varyings_fs).
+    * It is a constant in the compiled shader, so it is part of the cache
+    * key; 0 when there is no fragment shader. */
+   uint32_t noperspective;
    /* An internal fragment shader (mali_cmd_meta_gfx.c) whose draw forces
     * early depth/stencil and pixel kill unless it writes depth or
     * stencil: it gets no ATEST in that case, as panvk's frame shaders. */
@@ -626,11 +646,10 @@ MALI_PER_ARCH_DECL(void, shader_preprocess, (struct mali_device *dev, nir_shader
 
 /*
  * Lower, compile (kraid on v9 and v11, Mesa's Bifrost backend on v7),
- * upload. A vertex shader reads the fragment shader's noperspective mask
- * from the vs.noperspective_varyings system value, so it does not depend
- * on the fragment shader. On success *out holds one reference and its
- * cache key is key. VK_ERROR_INVALID_SHADER_NV if the compiler refuses the
- * shader (logged).
+ * upload. A vertex shader is compiled for info->noperspective, the
+ * fragment shader's noperspective mask. On success *out holds one
+ * reference and its cache key is key. VK_ERROR_INVALID_SHADER_NV if the
+ * compiler refuses the shader (logged).
  */
 MALI_PER_ARCH_DECL(VkResult, shader_compile,
                    (struct mali_device *dev, const struct mali_shader_compile_info *info,
@@ -651,6 +670,15 @@ MALI_PER_CSF_ARCH_DECL(VkResult, shader_compile_tess,
                         struct mali_tess_shaders *out));
 MALI_PER_CSF_ARCH_DECL(void, tess_shaders_unref,
                        (struct mali_device *dev, struct mali_tess_shaders *t));
+/* Tessellation with a geometry shader: the evaluation shader feeds the
+ * geometry shader as its vertex shader would (gs->sw_vs; t->tes NULL).
+ * Consumes the four NIRs. */
+MALI_PER_CSF_ARCH_DECL(VkResult, shader_compile_tess_gs,
+                       (struct mali_device *dev, const struct mali_shader_compile_info *vs,
+                        const struct mali_shader_compile_info *tcs,
+                        const struct mali_shader_compile_info *tes,
+                        const struct mali_shader_compile_info *gs, const blake3_hash key,
+                        struct mali_tess_shaders *out, struct mali_gs_shaders *gs_out));
 #endif
 
 /* Driver-side NIR lowering entry points (mali_nir_*.c). */

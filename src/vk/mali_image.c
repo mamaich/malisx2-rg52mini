@@ -340,7 +340,9 @@ image_layout(struct mali_device *dev, struct mali_image *image,
    struct mali_physical_device *pdev = mali_device_physical(dev);
 
    /* Swapchain images (VkNativeBufferANDROID) are laid out here and bound
-    * by vkCreateImage; AHB images are not supported. DRM format modifier tiling
+    * by vkCreateImage; AHB images are laid out again from the buffer when
+    * their dedicated memory is imported or exported (mali_device_memory.c).
+    * DRM format modifier tiling
     * takes DRM_FORMAT_MOD_LINEAR from a list, or explicitly with the
     * exporter's row stride and offset for one plane (the WSI layer's
     * imports). */
@@ -517,10 +519,13 @@ image_requirements(const struct mali_image *image, VkMemoryRequirements2 *pMemor
    vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {
       switch (stype) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
-         /* Only AHB images need a dedicated allocation. */
+         /* Only AHB images need a dedicated allocation: their layout comes
+          * from the buffer (mali_wsi_ahb_image_layout). */
          VkMemoryDedicatedRequirements *d = ext;
-         d->prefersDedicatedAllocation = VK_FALSE;
-         d->requiresDedicatedAllocation = VK_FALSE;
+         const bool ahb = image->vk.external_handle_types &
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+         d->prefersDedicatedAllocation = ahb;
+         d->requiresDedicatedAllocation = ahb;
          break;
       }
       default:
@@ -682,6 +687,29 @@ mali_GetImageSubresourceLayout2(VkDevice _device, VkImage _image,
       .arrayPitch = pl->array_stride,
       .depthPitch = s->surface_stride,
    };
+
+   /* VK_EXT_host_image_copy: what a MEMCPY copy of the subresource moves
+    * (mali_host_copy.c). */
+   VkSubresourceHostMemcpySize *memcpy_size =
+      vk_find_struct(pLayout->pNext, SUBRESOURCE_HOST_MEMCPY_SIZE);
+   if (memcpy_size)
+      memcpy_size->size = s->size;
+}
+
+/* maintenance5: the layout of an image not created yet, from a
+ * temporary one. */
+VKAPI_ATTR void VKAPI_CALL
+mali_GetDeviceImageSubresourceLayout(VkDevice _device,
+                                     const VkDeviceImageSubresourceInfo *pInfo,
+                                     VkSubresourceLayout2 *pLayout)
+{
+   VkImage image;
+   if (mali_CreateImage(_device, pInfo->pCreateInfo, NULL, &image) != VK_SUCCESS) {
+      pLayout->subresourceLayout = (VkSubresourceLayout){0};
+      return;
+   }
+   mali_GetImageSubresourceLayout2(_device, image, pInfo->pSubresource, pLayout);
+   mali_DestroyImage(_device, image, NULL);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
