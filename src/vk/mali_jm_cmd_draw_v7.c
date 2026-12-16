@@ -1334,6 +1334,39 @@ buffer_written(const struct mali_cmd_buffer *cmd, uint64_t addr, uint64_t size)
  * before it uses any, so they are in flight together.
  */
 #if defined(__aarch64__)
+/* 8-bit indices (VK_EXT_index_type_uint8; Azahar's), 64 a step. */
+static void
+scan_u8(const uint8_t *idx, uint32_t n, bool restart, uint32_t *min_out, uint32_t *max_out)
+{
+   uint8x16_t vmin = vdupq_n_u8(UINT8_MAX), vmax = vdupq_n_u8(0);
+   const uint8x16_t all = vdupq_n_u8(UINT8_MAX);
+   uint32_t i = 0;
+   for (; i + 64 <= n; i += 64) {
+      uint8x16_t v[4];
+      for (unsigned k = 0; k < 4; k++)
+         v[k] = vld1q_u8(idx + i + 16 * k);
+      for (unsigned k = 0; k < 4; k++) {
+         vmin = vminq_u8(vmin, v[k]);
+         /* A restart index counts as 0 for the max. */
+         vmax = vmaxq_u8(vmax, restart ? vbicq_u8(v[k], vceqq_u8(v[k], all)) : v[k]);
+      }
+   }
+   for (; i + 16 <= n; i += 16) {
+      const uint8x16_t v = vld1q_u8(idx + i);
+      vmin = vminq_u8(vmin, v);
+      vmax = vmaxq_u8(vmax, restart ? vbicq_u8(v, vceqq_u8(v, all)) : v);
+   }
+   uint32_t min = vminvq_u8(vmin), max = vmaxvq_u8(vmax);
+   for (; i < n; i++) {
+      const uint32_t v = idx[i];
+      min = MIN2(min, v);
+      if (!restart || v != UINT8_MAX)
+         max = MAX2(max, v);
+   }
+   *min_out = min;
+   *max_out = max;
+}
+
 static void
 scan_u16(const uint16_t *idx, uint32_t n, bool restart, uint32_t *min_out, uint32_t *max_out)
 {
@@ -1349,6 +1382,11 @@ scan_u16(const uint16_t *idx, uint32_t n, bool restart, uint32_t *min_out, uint3
          /* A restart index counts as 0 for the max. */
          vmax = vmaxq_u16(vmax, restart ? vbicq_u16(v[k], vceqq_u16(v[k], all)) : v[k]);
       }
+   }
+   for (; i + 8 <= n; i += 8) {
+      const uint16x8_t v = vld1q_u16(idx + i);
+      vmin = vminq_u16(vmin, v);
+      vmax = vmaxq_u16(vmax, restart ? vbicq_u16(v, vceqq_u16(v, all)) : v);
    }
    uint32_t min = vminvq_u16(vmin), max = vmaxvq_u16(vmax);
    for (; i < n; i++) {
@@ -1375,6 +1413,11 @@ scan_u32(const uint32_t *idx, uint32_t n, bool restart, uint32_t *min_out, uint3
          vmin = vminq_u32(vmin, v[k]);
          vmax = vmaxq_u32(vmax, restart ? vbicq_u32(v[k], vceqq_u32(v[k], all)) : v[k]);
       }
+   }
+   for (; i + 4 <= n; i += 4) {
+      const uint32x4_t v = vld1q_u32(idx + i);
+      vmin = vminq_u32(vmin, v);
+      vmax = vmaxq_u32(vmax, restart ? vbicq_u32(v, vceqq_u32(v, all)) : v);
    }
    uint32_t min = vminvq_u32(vmin), max = vmaxvq_u32(vmax);
    for (; i < n; i++) {
@@ -1447,12 +1490,13 @@ index_range(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, bool r
       }                                                                        \
    } while (0)
    switch (size) {
-   case 1: SCAN(uint8_t, 0xff); break;
 #if defined(__aarch64__)
+   case 1: scan_u8(base, count, restart, &min, &max); break;
    /* Index buffer offsets are a multiple of the index size. */
    case 2: scan_u16((const uint16_t *)base, count, restart, &min, &max); break;
    default: scan_u32((const uint32_t *)base, count, restart, &min, &max); break;
 #else
+   case 1: SCAN(uint8_t, 0xff); break;
    case 2: SCAN(uint16_t, 0xffff); break;
    default: SCAN(uint32_t, 0xffffffffu); break;
 #endif
