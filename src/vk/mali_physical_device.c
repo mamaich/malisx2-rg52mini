@@ -1219,11 +1219,24 @@ pipeline_robustness_for_arch(uint32_t arch)
  * call; mali_pipeline_state.c reads depth clamp, sample mask, alpha to
  * coverage and line mode from it on every arch), blend descriptors and
  * shaders included (mali_gfx_cur_baked). The logic op enable only where
- * there are logic ops (logic_op_for_arch). */
+ * there are logic ops (logic_op_for_arch).
+ *
+ * v7 offers it only with MALISX2_V7_EDS3=1. Azahar's libretro core, the 3DS
+ * emulator of the handhelds this fork serves, puts the extension in its own
+ * list whenever the device offers it, then sets the colour blend state
+ * through vkCmdSetColorBlendEnableEXT and the rest; but under RetroArch the
+ * device is RetroArch's, created with the few extensions the core's
+ * negotiation asks for, so those pointers are null and the first draw
+ * crashes (pc 0, seconds into Super Mario 3D Land). The emulators run here
+ * do not use the extension otherwise. */
 static bool
 eds3_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 10 || arch == 11 || arch == 12;
+   if (arch == 7) {
+      const char *e = getenv("MALISX2_V7_EDS3");
+      return e && !strcmp(e, "1");
+   }
+   return arch == 9 || arch == 10 || arch == 11 || arch == 12;
 }
 
 /* VK_EXT_depth_clip_enable: the bake's
