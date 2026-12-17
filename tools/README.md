@@ -34,7 +34,7 @@
 | `capture/` | разбор захвата заданий `MALISX2_MEASURE=csf` |
 | `logs/` | разбор логов драйвера: образы, статистика шейдеров, решения FP16 |
 | `mtrace/` | трасса заданий, которые драйвер (malisx2 или libmali) отдаёт ядру, с разбором pandecode |
-| `pgo/` | тренировка профиля PGO и сравнение профилей |
+| `pgo/` | тренировка профиля PGO и сравнение профилей; `pgo/android/` — то же для Android (GammaOS) |
 
 У каждого скрипта в начале написано, где он запускается («On the PC» или «On the console»),
 что принимает и что печатает.
@@ -177,3 +177,12 @@ G52 — в [../docs/hardware.md](../docs/hardware.md).
   с ПК: ARMSX2 (путь отрисовки);
 - `pgo/profcmp.py <новый.proftext> <старый.proftext>` — какая доля старого профиля ещё
   применима к новому коду: по ней решают, переснимать ли профиль.
+- `pgo/android/` — профиль для Android: так его сняла сессия GammaOS 17.12.2026 для
+  azahar-nano на RG52 Mini. Подробности — в [../docs/building.md](../docs/building.md),
+  «PGO для Android». Файлы:
+  - `build-android-pgo.sh gen|use` — на ПК, сборка NDK r28c: инструментированная или
+    LTO + PGO, пакет adrenotools. Переменные `M`, `S`, `NDK` — в начале скрипта;
+  - `pgo-dump.c` — вкомпилируется в инструментированную сборку и пишет профиль каждые 5 с,
+    потому что azahar-nano выходит через `_exit`;
+  - `az-mx2train.sh` и `train-run.sh` — на устройстве (`adb shell`): тренировка в
+    azahar-nano, сделано под свойства и пути GammaOS.
