@@ -447,48 +447,46 @@ fail:
  * Android's gralloc wrapper and the Vulkan loader pass the 0 on. The
  * buffer's real layout is in its private handle, which is what the gralloc
  * mapper reads it from. The handle is two fds (the buffer's dma-buf and a
- * memfd of metadata) followed by 37 ints; this is the front of it.
+ * memfd of metadata) followed by 37 ints or more.
  *
- * The layout is the one a handle from the RG Vita Pro (RK3576) shows: two
- * zero ints after the stride that Rockchip's published gralloc source does
- * not have, then the 32-bit format and modifiers at 0x44 and plane 0 at
- * 0x4c ({0, 7680, 1920, 1080} for a 1920x1080 RGBA8888 buffer). The checks
- * below refuse a handle laid out any other way rather than misread it.
+ * Its front is the same on the Rockchip devices seen (byte offsets from
+ * native_handle_t's version): the magic at 0x14, width and height at 0x18
+ * and 0x1c, the usages, the stride (the 0 the loader passes) at 0x38. What
+ * follows the stride differs:
+ *
+ *  - RG Vita Pro, RK3576: two zero ints Rockchip's published gralloc source
+ *    does not have, then the 32-bit format and modifiers at 0x44 and plane
+ *    0 ({offset, byte stride, width, height}) at 0x4c ({0, 7680, 1920, 1080}
+ *    for a 1920x1080 RGBA8888 buffer), size and layer count at 0x7c;
+ *  - RG52 Mini, RK3562 (Android 13 vendor, 41 ints): as the published
+ *    source, the format words right after the stride, at 0x3c (the base
+ *    format: 1 for RGBA8888) and 0x40, plane 0 at 0x44 ({0, 5120, 1280,
+ *    720} for a 1280x720 RGBA8888 swapchain buffer), size and layer count
+ *    at 0x74 (0x384000, 1).
+ *
+ * Each layout's own checks tell them apart (the RK3576's zero ints are no
+ * base format; the RK3562's plane 0 read as the RK3576's format is a
+ * modifier and its size no plane), and a handle neither fits is refused
+ * rather than misread.
  */
 #define ARM_GRALLOC_VERSION  12          /* sizeof(native_handle_t) */
 #define ARM_GRALLOC_NUM_FDS  2
 #define ARM_GRALLOC_NUM_INTS 37          /* later builds append more */
 #define ARM_GRALLOC_MAGIC    0x3141592
 
-struct arm_gralloc_handle {
-   int version, num_fds, num_ints;       /* native_handle_t */
-   int share_fd, share_attr_fd;
-   int magic;
-   int width, height, req_format;
-   uint64_t producer_usage, consumer_usage;
-   int stride;                           /* the 0 the loader passes */
-   int unknown[2];                       /* 0 on the RK3576 */
-   struct {
-      uint32_t base;
-      uint32_t modifiers;                /* 0 for an uncompressed layout */
-   } alloc_format;
-   struct {
-      uint32_t offset, byte_stride, alloc_width, alloc_height;
-   } plane[3];
-   int size, layer_count;
-   uint64_t backing_store_id, attr_size, reserved_region_size;
-   int type;
-};
+#define ARM_GRALLOC_MAGIC_AT  0x14
+#define ARM_GRALLOC_WIDTH_AT  0x18
+#define ARM_GRALLOC_HEIGHT_AT 0x1c
 
-_Static_assert(offsetof(struct arm_gralloc_handle, magic) == 0x14, "arm gralloc magic");
-_Static_assert(offsetof(struct arm_gralloc_handle, stride) == 0x38, "arm gralloc stride");
-_Static_assert(offsetof(struct arm_gralloc_handle, alloc_format) == 0x44, "arm gralloc format");
-_Static_assert(offsetof(struct arm_gralloc_handle, plane) == 0x4c, "arm gralloc planes");
-_Static_assert(offsetof(struct arm_gralloc_handle, size) == 0x7c, "arm gralloc size");
-_Static_assert(offsetof(struct arm_gralloc_handle, type) == 0xa0, "arm gralloc type");
-_Static_assert(sizeof(struct arm_gralloc_handle) ==
-                  3 * sizeof(int) + 4 * (ARM_GRALLOC_NUM_FDS + ARM_GRALLOC_NUM_INTS),
-               "arm gralloc handle size");
+static const struct {
+   const char *device;
+   /* byte offsets: the base format (0: not looked at), the word that is 0
+    * for an uncompressed layout, plane 0, the buffer's size, its layers */
+   unsigned base, modifiers, plane, size, layers;
+} arm_gralloc_layouts[] = {
+   {"RK3576", 0, 0x48, 0x4c, 0x7c, 0x80},
+   {"RK3562", 0x3c, 0x40, 0x44, 0x74, 0x78},
+};
 
 /*
  * Plane 0's row stride in pixels from an Arm gralloc handle, or 0 with a
@@ -501,36 +499,59 @@ static uint32_t
 arm_gralloc_stride_px(const int *handle, const struct mali_image *image, const char **why)
 {
    const unsigned bpp = util_format_get_blocksize(image->planes[0].format);
-   struct arm_gralloc_handle h;
+   const uint32_t width = image->vk.extent.width, height = image->vk.extent.height;
 
    if (handle[0] != ARM_GRALLOC_VERSION || handle[1] != ARM_GRALLOC_NUM_FDS ||
        handle[2] < ARM_GRALLOC_NUM_INTS || handle[2] > 256) {
       *why = "the handle is not an Arm gralloc 4 handle (its fd and int counts)";
       return 0;
    }
-   memcpy(&h, handle, sizeof(h));
-   if (h.magic != ARM_GRALLOC_MAGIC) {
+   const unsigned bytes = 4u * (3u + (unsigned)handle[1] + (unsigned)handle[2]);
+#define HANDLE_WORD(at) ((uint32_t)handle[(at) / 4])
+   if (HANDLE_WORD(ARM_GRALLOC_MAGIC_AT) != ARM_GRALLOC_MAGIC) {
       *why = "the handle is not an Arm gralloc 4 handle (its magic)";
       return 0;
    }
-   if (h.width != (int)image->vk.extent.width || h.height != (int)image->vk.extent.height ||
-       h.layer_count > 1) {
+   if (HANDLE_WORD(ARM_GRALLOC_WIDTH_AT) != width || HANDLE_WORD(ARM_GRALLOC_HEIGHT_AT) != height) {
       *why = "the handle's size disagrees with the image";
       return 0;
    }
-   if (h.alloc_format.modifiers) {
+
+   *why = "the handle's plane 0 does not describe a linear buffer that holds the image";
+   bool compressed = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(arm_gralloc_layouts); i++) {
+      const unsigned base_at = arm_gralloc_layouts[i].base;
+      const unsigned plane = arm_gralloc_layouts[i].plane;
+      if (arm_gralloc_layouts[i].layers + 4 > bytes)
+         continue;
+      if (base_at) {
+         /* (a base format is a small number and never 0) */
+         const uint32_t base = HANDLE_WORD(base_at);
+         if (!base)
+            continue;
+         if (base > 0xffff) {
+            compressed = true;
+            continue;
+         }
+      }
+      if (HANDLE_WORD(arm_gralloc_layouts[i].layers) > 1)
+         continue;
+      if (HANDLE_WORD(arm_gralloc_layouts[i].modifiers)) {
+         compressed = true;
+         continue;
+      }
+      const uint32_t offset = HANDLE_WORD(plane), pitch = HANDLE_WORD(plane + 4);
+      const uint32_t alloc_height = HANDLE_WORD(plane + 12);
+      const uint32_t size = HANDLE_WORD(arm_gralloc_layouts[i].size);
+      if (offset || !pitch || pitch % bpp || pitch < (uint64_t)width * bpp ||
+          alloc_height < height || (size > 0 && (uint64_t)pitch * height > size))
+         continue;
+      return pitch / bpp;
+   }
+#undef HANDLE_WORD
+   if (compressed)
       *why = "gralloc allocated a compressed or tiled buffer";
-      return 0;
-   }
-   const uint32_t pitch = h.plane[0].byte_stride;
-   if (h.plane[0].offset || !pitch || pitch % bpp ||
-       pitch < (uint64_t)image->vk.extent.width * bpp ||
-       h.plane[0].alloc_height < image->vk.extent.height ||
-       (h.size > 0 && (uint64_t)pitch * image->vk.extent.height > (uint32_t)h.size)) {
-      *why = "the handle's plane 0 does not describe a linear buffer that holds the image";
-      return 0;
-   }
-   return pitch / bpp;
+   return 0;
 }
 
 VkResult
@@ -650,6 +671,10 @@ static const struct {
     * have no YUV transform, mean these bits name none. (0xc310000, with
     * COMPOSER_OVERLAY, is laid out without tiled headers.) */
    uint32_t afbc;
+   /* Where a layout keeps the base format in a word of its own, followed by
+    * a word that is 0 for an uncompressed buffer (0: it does not): the
+    * entry fits only a handle with a base format there. */
+   int base;
 } arm_layouts[] = {
    /* RG 476H, Unisoc T820, Android 13: dma-buf, metadata memfd. Its AFBC
     * (0x90000, 0x10000) has headers in rows, padded to 1 KiB: not
@@ -658,7 +683,13 @@ static const struct {
    /* RG 477V, MediaTek MT6897, Android 14: MediaTek's gralloc_extra inode,
     * dma-buf, metadata memfd; 18 ints of MediaTek's before Arm's part. */
    {"Arm gralloc (MediaTek)", 3, 60, 18, 30, 34, 8, 1, 0xc410000},
-   /* RG Vita Pro, RK3576 (struct arm_gralloc_handle above): the format
+   /* RG52 Mini, RK3562 (arm_gralloc_layouts above): the base format at
+    * 0x3c (its modifiers from bit 16 up, more in the word after it), plane
+    * 0's byte stride at 0x48, size at 0x74. Ahead of the RK3576's entry,
+    * whose counts and magic its handle has too; the RK3576's handle has a
+    * zero int where this one has the base format. */
+   {"Arm gralloc (Rockchip RK3562)", 2, ARM_GRALLOC_NUM_INTS, 0, 10, 13, 24, 0, 0, 10},
+   /* RG Vita Pro, RK3576 (arm_gralloc_layouts above): the format
     * word's modifiers at 0x48, plane 0's byte stride at 0x50, size at 0x7c. */
    {"Arm gralloc (Rockchip)", 2, ARM_GRALLOC_NUM_INTS, 0, 13, 15, 26, 0, 0},
 };
@@ -678,12 +709,15 @@ mali_ahb_handle_layout(const struct mali_ahb_desc *d, uint64_t wanted,
       if (nfds != arm_layouts[i].fds || nints < arm_layouts[i].ints ||
           (uint32_t)ints[arm_layouts[i].magic] != ARM_GRALLOC_MAGIC)
          continue;
+      const int base = arm_layouts[i].base;
+      if (base && !ints[base])
+         continue;
       /* The Rockchip entry also fits the Unisoc handle's counts: the first
        * that matches wins, the longer handle first. */
       out->name = arm_layouts[i].name;
       out->fd = fds[arm_layouts[i].fd];
       out->modifiers = (uint32_t)ints[arm_layouts[i].format] & 0xffff0000u;
-      out->compressed = out->modifiers != 0;
+      out->compressed = out->modifiers != 0 || (base && ints[base + 1] != 0);
       out->afbc = out->compressed && out->modifiers == arm_layouts[i].afbc;
       out->row_stride = (uint32_t)ints[arm_layouts[i].byte_stride];
       out->size = (uint32_t)ints[arm_layouts[i].size];
