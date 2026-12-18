@@ -1202,7 +1202,9 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
    if (vs_ref)
       d->dirty |= MALI_GFX_DIRTY_VS_FAU;
    struct mali_graphics_sysvals sv;
-   if (d->dirty & (MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU)) {
+   const bool fau_dirty = d->dirty & (MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU);
+   const uint64_t t_fau = unlikely(mali_cpuprof_on) && fau_dirty ? os_time_get_nano() : 0;
+   if (fau_dirty) {
       mali_gfx_fill_sysvals(cmd, &sv);
       sv.vs.raw_vertex_offset = dd->raw_vertex_offset;
    }
@@ -1242,6 +1244,8 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
          t->fs_ubo_owed = p->fs && p->fs->fau.ubo_push_count && t->fs_fau;
       }
    }
+   if (unlikely(t_fau))
+      mali_cpuprof_part(MALI_CPUPROF_FAU, t_fau);
    if (d->dirty & MALI_GFX_DIRTY_VIEWPORT) {
       t->viewport = emit_viewport(cmd);
       if (!t->viewport)
@@ -1699,8 +1703,14 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    const uint64_t t_prep = unlikely(mali_cpuprof_on) ? os_time_get_nano() : 0;
    /* The draw state, then the vertex attributes and the varying buffers,
     * which are per draw. */
-   const bool prepared = prepare_draw(cmd, di, &dd) && emit_attributes(cmd, p, di, &dd, NULL) &&
-                         emit_varying_bufs(cmd, t, di, &dd, NULL);
+   bool prepared = prepare_draw(cmd, di, &dd);
+   if (prepared) {
+      const uint64_t t_attr = unlikely(t_prep) ? os_time_get_nano() : 0;
+      prepared = emit_attributes(cmd, p, di, &dd, NULL);
+      if (unlikely(t_attr))
+         mali_cpuprof_part(MALI_CPUPROF_ATTRIBS, t_attr);
+   }
+   prepared = prepared && emit_varying_bufs(cmd, t, di, &dd, NULL);
    if (unlikely(t_prep))
       mali_cpuprof_part(MALI_CPUPROF_DRAWPREP, t_prep);
    if (!prepared) {
@@ -1774,27 +1784,40 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
        !mali_v7_irange_begin(cmd, c, DIV_ROUND_UP(dd.gpu_count, MALI_V7_IRANGE_CHUNK), &patch))
       goto fail;
    uint16_t vs_copy = 0, fs_copy = 0, fs_ubo = 0;
+   const uint64_t t_dcopy =
+      unlikely(mali_cpuprof_on) && (dd.vs_copy || dd.fs_copy) ? os_time_get_nano() : 0;
    if (dd.vs_copy &&
        !mali_v7_desc_copy(cmd, c, p->vs, &t->vs_tab, dd.vs_img_buf_offset, patch, &vs_copy))
       goto fail;
+   if (unlikely(t_dcopy))
+      mali_cpuprof_part(MALI_CPUPROF_DESCCOPY, t_dcopy);
    /* The vertex shader's uniform buffer words, which the Vertex job reads
     * from its FAU block: a copy job between the descriptor copy and it. */
    uint16_t vs_dep = vs_copy ? vs_copy : patch;
+   const uint64_t t_ucopy = unlikely(mali_cpuprof_on) && dd.vs_ubo_copy ? os_time_get_nano() : 0;
    if (dd.vs_ubo_copy &&
        !mali_v7_ubo_copy(cmd, c, p->vs, &cmd->gfx.desc, t->vs_fau, t->vs_fau_rec.cpu, vs_dep,
                          &vs_dep))
       goto fail;
+   if (unlikely(t_ucopy))
+      mali_cpuprof_part(MALI_CPUPROF_UBOCOPY, t_ucopy);
+   const uint64_t t_fcopy = unlikely(mali_cpuprof_on) && dd.fs_copy ? os_time_get_nano() : 0;
    if (dd.fs_copy && !mali_v7_desc_copy(cmd, c, p->fs, &t->fs_tab, 0, 0, &fs_copy))
       goto fail;
+   if (unlikely(t_fcopy))
+      mali_cpuprof_part(MALI_CPUPROF_DESCCOPY, t_fcopy);
    /* The fragment shader's uniform buffer words, which only the fragment
     * job reads: copied by the first draw that tiles after the block was
     * built. One built for a draw that does not tile (rasterizer discard)
     * stays owed, and with it kept for later draws (fau_follows_tables), the
     * next one that tiles must not find it empty. */
    if (tiling && t->fs_ubo_owed) {
+      const uint64_t t_fu = unlikely(mali_cpuprof_on) ? os_time_get_nano() : 0;
       if (!mali_v7_ubo_copy(cmd, c, p->fs, &cmd->gfx.desc, t->fs_fau, t->fs_fau_rec.cpu, 0,
                             &fs_ubo))
          goto fail;
+      if (unlikely(t_fu))
+         mali_cpuprof_part(MALI_CPUPROF_UBOCOPY, t_fu);
       t->fs_ubo_owed = false;
    }
    cmd->jm.stats.desc_copies[0] += vs_copy != 0;

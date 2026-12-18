@@ -154,6 +154,10 @@ static const char *const part_names[MALI_CPUPROF_PART_COUNT] = {
    [MALI_CPUPROF_IDXSCAN] = "(idxscan",
    [MALI_CPUPROF_DRAWPREP] = "(drawprep",
    [MALI_CPUPROF_IDXREUSE] = "(idxreuse",
+   [MALI_CPUPROF_FAU] = "(fau",
+   [MALI_CPUPROF_ATTRIBS] = "(attribs",
+   [MALI_CPUPROF_DESCCOPY] = "(desccopy",
+   [MALI_CPUPROF_UBOCOPY] = "(ubocopy",
 };
 
 struct thread_stats {

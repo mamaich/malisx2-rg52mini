@@ -137,6 +137,10 @@ enum mali_cpuprof_part {
    MALI_CPUPROF_IDXSCAN,  /* v7: an indexed draw's index range scan */
    MALI_CPUPROF_DRAWPREP, /* v7: a draw's descriptors and state (prepare_draw) */
    MALI_CPUPROF_IDXREUSE, /* v7: an indexed draw that took the previous one's range */
+   MALI_CPUPROF_FAU,      /* v7: a draw's FAU blocks, kept or built (in drawprep) */
+   MALI_CPUPROF_ATTRIBS,  /* v7: a direct draw's vertex attributes (in drawprep) */
+   MALI_CPUPROF_DESCCOPY, /* v7: a direct draw's descriptor table copies */
+   MALI_CPUPROF_UBOCOPY,  /* v7: a direct draw's uniform buffer word copies */
    MALI_CPUPROF_PART_COUNT
 };
 extern bool mali_cpuprof_on;
