@@ -91,6 +91,11 @@ void mali_disassemble(FILE *fp, uint64_t gpu_id, const void *code, size_t size);
  * (tests). */
 unsigned mali_kraid_guard_refusals(void);
 
+/* The key of the pipeline stage this thread compiles next (size bytes, NULL
+ * when done): MALISX2_NIR_DUMP names its dumps after the key's first eight
+ * bytes, so that the dumps of two runs pair up. */
+void mali_compile_dump_key(const uint8_t *key, unsigned size);
+
 #ifdef __cplusplus
 }
 #endif

@@ -739,7 +739,9 @@ stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
    int64_t start = os_time_get_nano();
    bool dup = false, overlap = false;
    const int slot = compile_dups_on() ? compile_begin(st->key, &dup, &overlap) : -1;
+   mali_compile_dump_key(st->key, sizeof(st->key));
    VkResult result = stage_compile_work(dev, cache, flags, st, layout, state, vs);
+   mali_compile_dump_key(NULL, 0);
    if (compile_dups_on())
       compile_end(slot, dup, st->shader ? mesa_shader_stage_name(st->shader->stage) : "failed",
                   os_time_get_nano() - start);

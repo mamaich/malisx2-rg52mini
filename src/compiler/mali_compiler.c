@@ -205,7 +205,9 @@ mali_kraid_guard_refusals(void)
 /*
  * MALISX2_NIR_DUMP=<dir> writes each shader pan_shader_compile() gets, with
  * its compile inputs, to <dir>/<pid>-<n>.mxnir, so that the compiler can be
- * rerun on the shader off the device. The file: struct mali_nir_dump, then
+ * rerun on the shader off the device; a pipeline stage's to
+ * <dir>/<key>-<pid>-<n>.mxnir, its key's first eight bytes in hex
+ * (mali_compile_dump_key). The file: struct mali_nir_dump, then
  * the inputs, the model, the varying layout (if any), the shader info as
  * the driver filled it, and nir_serialize()'s blob, each `*_size` bytes.
  */
@@ -214,14 +216,24 @@ struct mali_nir_dump {
    uint32_t inputs_size, model_size, layout_size, info_size, nir_size;
 };
 
+static __thread char dump_key[17];
+
+void
+mali_compile_dump_key(const uint8_t *key, unsigned size)
+{
+   dump_key[0] = 0;
+   for (unsigned i = 0; key && i < MIN2(size, 8); i++)
+      snprintf(dump_key + 2 * i, 3, "%02x", key[i]);
+}
+
 static void
 dump_nir(const char *dir, const nir_shader *nir,
          const struct pan_compile_inputs *inputs, const struct pan_shader_info *info)
 {
    static unsigned seq;
    char path[512];
-   snprintf(path, sizeof(path), "%s/%d-%04u.mxnir", dir, (int)getpid(),
-            p_atomic_inc_return(&seq));
+   snprintf(path, sizeof(path), "%s/%s%s%d-%04u.mxnir", dir, dump_key, dump_key[0] ? "-" : "",
+            (int)getpid(), p_atomic_inc_return(&seq));
 
    struct blob blob;
    blob_init(&blob);
