@@ -141,6 +141,11 @@ enum mali_cpuprof_part {
    MALI_CPUPROF_ATTRIBS,  /* v7: a direct draw's vertex attributes (in drawprep) */
    MALI_CPUPROF_DESCCOPY, /* v7: a direct draw's descriptor table copies */
    MALI_CPUPROF_UBOCOPY,  /* v7: a direct draw's uniform buffer word copies */
+   MALI_CPUPROF_SUBLOCK,  /* JM submit: waiting for the device lock */
+   MALI_CPUPROF_SUBWAIT,  /* JM submit: finished atoms read and faults checked */
+   MALI_CPUPROF_PREPCB,   /* JM submit: the command buffers prepared */
+   MALI_CPUPROF_HOSTUBO,  /* JM submit, v7: uniform buffer words copied on the CPU */
+   MALI_CPUPROF_BUILD,    /* JM submit: the atoms built and handed to the kernel */
    MALI_CPUPROF_PART_COUNT
 };
 extern bool mali_cpuprof_on;

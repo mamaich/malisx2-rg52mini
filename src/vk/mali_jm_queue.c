@@ -1401,9 +1401,19 @@ submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
    if (vk_queue_submit_has_bind(submit))
       return vk_errorf(vkq, VK_ERROR_FEATURE_NOT_PRESENT, "sparse binding is not supported");
 
+   const bool prof = unlikely(mali_cpuprof_on);
+   uint64_t t_part = prof ? os_time_get_nano() : 0;
    pthread_mutex_lock(&dev->lock);
+   if (prof) {
+      mali_cpuprof_part(MALI_CPUPROF_SUBLOCK, t_part);
+      t_part = os_time_get_nano();
+   }
    /* Free atom numbers and notice faults first. */
    const char *msg = MALI_PER_ARCH(queue_wait)(dev);
+   if (prof) {
+      mali_cpuprof_part(MALI_CPUPROF_SUBWAIT, t_part);
+      t_part = os_time_get_nano();
+   }
    if (msg || dev->lost) {
       char copy[sizeof(jd->fault_msg)];
       snprintf(copy, sizeof(copy), "%s", msg ? msg : "");
@@ -1414,12 +1424,18 @@ submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
    }
 
    VkResult result = prepare_command_buffers(dev, submit);
+   if (prof) {
+      mali_cpuprof_part(MALI_CPUPROF_PREPCB, t_part);
+      t_part = os_time_get_nano();
+   }
 #if PAN_ARCH < 9
    if (result == VK_SUCCESS) {
       for (uint32_t c = 0; c < submit->command_buffer_count; c++)
          mali_v7_host_ubo_run(
             container_of(submit->command_buffers[c], struct mali_cmd_buffer, vk));
    }
+   if (prof)
+      mali_cpuprof_part(MALI_CPUPROF_HOSTUBO, t_part);
 #endif
    if (result != VK_SUCCESS) {
       char copy[sizeof(jd->fault_msg)];
@@ -1460,6 +1476,8 @@ submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   if (prof)
+      t_part = os_time_get_nano();
    mali_jm_build_begin(dev, seqno);
    q->submit_tiled = 0;
    q->submit_heap_waits = 0;
@@ -1471,6 +1489,8 @@ submit_part(struct vk_queue *vkq, struct vk_queue_submit *submit)
       result = mali_jm_build_end(dev, true, &tracker, &built, NULL);
    else
       mali_jm_build_abort(dev);
+   if (prof)
+      mali_cpuprof_part(MALI_CPUPROF_BUILD, t_part);
 
    if (unlikely(jd->measure_cap)) {
       mali_jm_measure_capture_end(dev, jd->measure_cap);

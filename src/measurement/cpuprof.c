@@ -158,6 +158,11 @@ static const char *const part_names[MALI_CPUPROF_PART_COUNT] = {
    [MALI_CPUPROF_ATTRIBS] = "(attribs",
    [MALI_CPUPROF_DESCCOPY] = "(desccopy",
    [MALI_CPUPROF_UBOCOPY] = "(ubocopy",
+   [MALI_CPUPROF_SUBLOCK] = "(sublock",
+   [MALI_CPUPROF_SUBWAIT] = "(subwait",
+   [MALI_CPUPROF_PREPCB] = "(prepcb",
+   [MALI_CPUPROF_HOSTUBO] = "(hostubo",
+   [MALI_CPUPROF_BUILD] = "(build",
 };
 
 struct thread_stats {
