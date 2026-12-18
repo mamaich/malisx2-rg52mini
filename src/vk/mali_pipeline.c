@@ -614,11 +614,11 @@ strip_unused_outputs(nir_shader *nir, uint64_t keep)
 }
 
 static VkResult
-stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
-              VkPipelineCreateFlags2KHR flags, struct stage *st,
-              const struct vk_pipeline_layout *layout,
-              const struct vk_graphics_pipeline_state *state,
-              const struct mali_shader *vs)
+stage_compile_work(struct mali_device *dev, struct vk_pipeline_cache *cache,
+                   VkPipelineCreateFlags2KHR flags, struct stage *st,
+                   const struct vk_pipeline_layout *layout,
+                   const struct vk_graphics_pipeline_state *state,
+                   const struct mali_shader *vs)
 {
    int64_t start = os_time_get_nano();
 
@@ -654,6 +654,96 @@ stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
    st->shader = shader;
    st->duration_ns = os_time_get_nano() - start;
    return VK_SUCCESS;
+}
+
+/*
+ * MALISX2_COMPILE_DUPS=1 (for measuring): each stage compile that starts
+ * while another thread compiles the same key is logged with its time, the
+ * work a wait for the other compile would save (MaliDS waits). The keys
+ * being compiled sit in a small table; a compile that finds it full is not
+ * counted.
+ */
+#define COMPILES_IN_FLIGHT 64
+static struct {
+   simple_mtx_t lock;
+   unsigned compiles, overlapped, dups;
+   uint64_t dup_ns;
+   blake3_hash keys[COMPILES_IN_FLIGHT];
+   bool busy[COMPILES_IN_FLIGHT];
+} compiles = {.lock = SIMPLE_MTX_INITIALIZER};
+
+static bool
+compile_dups_on(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = debug_get_bool_option("MALISX2_COMPILE_DUPS", false);
+   return on;
+}
+
+/* The key's slot (-1: not counted) and whether another thread compiles it. */
+static int
+compile_begin(const blake3_hash key, bool *dup, bool *overlap)
+{
+   int slot = -1;
+   *dup = *overlap = false;
+   simple_mtx_lock(&compiles.lock);
+   compiles.compiles++;
+   for (int i = 0; i < COMPILES_IN_FLIGHT; i++) {
+      if (compiles.busy[i]) {
+         *overlap = true;
+         if (!memcmp(compiles.keys[i], key, sizeof(blake3_hash)))
+            *dup = true;
+      } else if (slot < 0) {
+         slot = i;
+      }
+   }
+   if (slot >= 0) {
+      compiles.busy[slot] = true;
+      memcpy(compiles.keys[slot], key, sizeof(blake3_hash));
+   }
+   compiles.overlapped += *overlap;
+   simple_mtx_unlock(&compiles.lock);
+   return slot;
+}
+
+static void
+compile_end(int slot, bool dup, const char *stage, int64_t ns)
+{
+   simple_mtx_lock(&compiles.lock);
+   if (slot >= 0)
+      compiles.busy[slot] = false;
+   if (dup) {
+      compiles.dups++;
+      compiles.dup_ns += ns;
+   }
+   const unsigned n = compiles.compiles, o = compiles.overlapped, d = compiles.dups;
+   const double d_ms = compiles.dup_ns / 1e6;
+   simple_mtx_unlock(&compiles.lock);
+   if (dup)
+      mesa_logi("malisx2 compile dups: a %s stage compiled while another thread compiled the "
+                "same key, %.1f ms; so far %u of %u compiles, %.0f ms (%u overlapped another)",
+                stage, ns / 1e6, d, n, d_ms, o);
+   else if (n % 100 == 0)
+      mesa_logi("malisx2 compile dups: %u of %u compiles, %.0f ms (%u overlapped another)", d, n,
+                d_ms, o);
+}
+
+static VkResult
+stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
+              VkPipelineCreateFlags2KHR flags, struct stage *st,
+              const struct vk_pipeline_layout *layout,
+              const struct vk_graphics_pipeline_state *state,
+              const struct mali_shader *vs)
+{
+   int64_t start = os_time_get_nano();
+   bool dup = false, overlap = false;
+   const int slot = compile_dups_on() ? compile_begin(st->key, &dup, &overlap) : -1;
+   VkResult result = stage_compile_work(dev, cache, flags, st, layout, state, vs);
+   if (compile_dups_on())
+      compile_end(slot, dup, st->shader ? mesa_shader_stage_name(st->shader->stage) : "failed",
+                  os_time_get_nano() - start);
+   return result;
 }
 
 static void
