@@ -55,6 +55,7 @@
 #include "mali_arch.h"
 
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -657,20 +658,27 @@ stage_compile_work(struct mali_device *dev, struct vk_pipeline_cache *cache,
 }
 
 /*
- * MALISX2_COMPILE_DUPS=1 (for measuring): each stage compile that starts
- * while another thread compiles the same key is logged with its time, the
- * work a wait for the other compile would save (MaliDS waits). The keys
- * being compiled sit in a small table; a compile that finds it full is not
- * counted.
+ * Stages compiled at once by several threads (Azahar's preload, ARMSX2's
+ * and Dolphin's compile threads): one that starts while another thread
+ * compiles the same key waits for that compile and takes its shader from
+ * the pipeline cache it went into, as MaliDS does. On Super Mario 3D Land's
+ * first start (Azahar's preload of 855 pipelines on two threads, the cache
+ * on) 15 to 25 of 300 compiles were such duplicates, 7 s of CPU, mostly
+ * large vertex shaders; waiting for them cut the preload from 10.3 s to
+ * 8.9 s. A stage whose key no compile holds, a full table, or no cache to
+ * share through (no_pipeline_cache) compiles as before. MALISX2_COMPILE_DEDUP=0: duplicates compile again.
+ * MALISX2_COMPILE_DUPS=1 (for measuring) logs each duplicate, waited for or
+ * compiled, with its time.
  */
 #define COMPILES_IN_FLIGHT 64
 static struct {
-   simple_mtx_t lock;
-   unsigned compiles, overlapped, dups;
-   uint64_t dup_ns;
+   pthread_mutex_t lock;
+   pthread_cond_t done;
+   unsigned compiles, overlapped, dups, waits;
+   uint64_t dup_ns, wait_ns;
    blake3_hash keys[COMPILES_IN_FLIGHT];
    bool busy[COMPILES_IN_FLIGHT];
-} compiles = {.lock = SIMPLE_MTX_INITIALIZER};
+} compiles = {.lock = PTHREAD_MUTEX_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
 
 static bool
 compile_dups_on(void)
@@ -681,52 +689,65 @@ compile_dups_on(void)
    return on;
 }
 
-/* The key's slot (-1: not counted) and whether another thread compiles it. */
-static int
-compile_begin(const blake3_hash key, bool *dup, bool *overlap)
+static bool
+compile_dedup_on(void)
 {
-   int slot = -1;
-   *dup = *overlap = false;
-   simple_mtx_lock(&compiles.lock);
-   compiles.compiles++;
+   static int on = -1;
+   if (on < 0)
+      on = debug_get_bool_option("MALISX2_COMPILE_DEDUP", true);
+   return on;
+}
+
+/* Whether another thread compiles key. Called with compiles.lock held. */
+static bool
+compile_in_flight(const blake3_hash key, bool *overlap)
+{
+   bool dup = false;
+   *overlap = false;
    for (int i = 0; i < COMPILES_IN_FLIGHT; i++) {
       if (compiles.busy[i]) {
          *overlap = true;
          if (!memcmp(compiles.keys[i], key, sizeof(blake3_hash)))
-            *dup = true;
-      } else if (slot < 0) {
-         slot = i;
+            dup = true;
       }
    }
-   if (slot >= 0) {
-      compiles.busy[slot] = true;
-      memcpy(compiles.keys[slot], key, sizeof(blake3_hash));
+   return dup;
+}
+
+/* A free slot for key, -1 if the table is full. Called with compiles.lock held. */
+static int
+compile_claim(const blake3_hash key)
+{
+   for (int i = 0; i < COMPILES_IN_FLIGHT; i++) {
+      if (!compiles.busy[i]) {
+         compiles.busy[i] = true;
+         memcpy(compiles.keys[i], key, sizeof(blake3_hash));
+         return i;
+      }
    }
-   compiles.overlapped += *overlap;
-   simple_mtx_unlock(&compiles.lock);
-   return slot;
+   return -1;
 }
 
 static void
-compile_end(int slot, bool dup, const char *stage, int64_t ns)
+compile_log(bool dup, bool waited, const char *stage, int64_t ns)
 {
-   simple_mtx_lock(&compiles.lock);
-   if (slot >= 0)
-      compiles.busy[slot] = false;
-   if (dup) {
-      compiles.dups++;
-      compiles.dup_ns += ns;
-   }
-   const unsigned n = compiles.compiles, o = compiles.overlapped, d = compiles.dups;
-   const double d_ms = compiles.dup_ns / 1e6;
-   simple_mtx_unlock(&compiles.lock);
-   if (dup)
-      mesa_logi("malisx2 compile dups: a %s stage compiled while another thread compiled the "
-                "same key, %.1f ms; so far %u of %u compiles, %.0f ms (%u overlapped another)",
-                stage, ns / 1e6, d, n, d_ms, o);
+   const unsigned n = compiles.compiles, o = compiles.overlapped, d = compiles.dups,
+                  w = compiles.waits;
+   const double d_ms = compiles.dup_ns / 1e6, w_ms = compiles.wait_ns / 1e6;
+   if (dup && waited)
+      mesa_logi("malisx2 compile dups: a %s stage waited %.1f ms for another thread's compile "
+                "of the same key; so far %u of %u compiles compiled again, %.0f ms, %u waited, "
+                "%.0f ms (%u overlapped another)",
+                stage, ns / 1e6, d, n, d_ms, w, w_ms, o);
+   else if (dup)
+      mesa_logi("malisx2 compile dups: a %s stage compiled again while another thread compiled "
+                "the same key, %.1f ms; so far %u of %u compiles compiled again, %.0f ms, %u "
+                "waited, %.0f ms (%u overlapped another)",
+                stage, ns / 1e6, d, n, d_ms, w, w_ms, o);
    else if (n % 100 == 0)
-      mesa_logi("malisx2 compile dups: %u of %u compiles, %.0f ms (%u overlapped another)", d, n,
-                d_ms, o);
+      mesa_logi("malisx2 compile dups: %u of %u compiles compiled again, %.0f ms, %u waited, "
+                "%.0f ms (%u overlapped another)",
+                d, n, d_ms, w, w_ms, o);
 }
 
 static VkResult
@@ -736,15 +757,60 @@ stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
               const struct vk_graphics_pipeline_state *state,
               const struct mali_shader *vs)
 {
-   int64_t start = os_time_get_nano();
-   bool dup = false, overlap = false;
-   const int slot = compile_dups_on() ? compile_begin(st->key, &dup, &overlap) : -1;
+   const int64_t start = os_time_get_nano();
+   const bool count = compile_dups_on();
+   const bool dedup = compile_dedup_on() && cache && !no_pipeline_cache();
+   bool overlap = false, dup = false;
+   int slot = -1;
+
+   if (count || dedup) {
+      pthread_mutex_lock(&compiles.lock);
+      compiles.compiles++;
+      dup = compile_in_flight(st->key, &overlap);
+      compiles.overlapped += overlap;
+      while (dedup && dup) {
+         /* Wait for the other compile, then look its shader up. */
+         while (compile_in_flight(st->key, &overlap))
+            pthread_cond_wait(&compiles.done, &compiles.lock);
+         pthread_mutex_unlock(&compiles.lock);
+         const bool hit = stage_lookup(dev, cache, st);
+         pthread_mutex_lock(&compiles.lock);
+         if (hit) {
+            compiles.waits++;
+            compiles.wait_ns += os_time_get_nano() - start;
+            if (count)
+               compile_log(true, true, mesa_shader_stage_name(st->shader->stage),
+                           os_time_get_nano() - start);
+            pthread_mutex_unlock(&compiles.lock);
+            st->duration_ns = os_time_get_nano() - start;
+            return VK_SUCCESS;
+         }
+         /* Not in the cache (that compile failed): compile it here, unless
+          * another thread has started on it meanwhile. */
+         dup = compile_in_flight(st->key, &overlap);
+      }
+      slot = compile_claim(st->key);
+      pthread_mutex_unlock(&compiles.lock);
+   }
+
    mali_compile_dump_key(st->key, sizeof(st->key));
    VkResult result = stage_compile_work(dev, cache, flags, st, layout, state, vs);
    mali_compile_dump_key(NULL, 0);
-   if (compile_dups_on())
-      compile_end(slot, dup, st->shader ? mesa_shader_stage_name(st->shader->stage) : "failed",
-                  os_time_get_nano() - start);
+
+   if (count || dedup) {
+      pthread_mutex_lock(&compiles.lock);
+      if (slot >= 0)
+         compiles.busy[slot] = false;
+      if (dup) {
+         compiles.dups++;
+         compiles.dup_ns += os_time_get_nano() - start;
+      }
+      if (count)
+         compile_log(dup, false, st->shader ? mesa_shader_stage_name(st->shader->stage) : "failed",
+                     os_time_get_nano() - start);
+      pthread_cond_broadcast(&compiles.done);
+      pthread_mutex_unlock(&compiles.lock);
+   }
    return result;
 }
 
