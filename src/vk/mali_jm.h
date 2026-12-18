@@ -399,9 +399,14 @@ struct mali_jm_draw_tmpl {
       void *cpu; /* the block on the CPU (the uniform buffer words' copy
                   * at submit, mali_v7_ubo_copy) */
       uint32_t total;
-      uint32_t ubo_src_count;
+      /* Where its uniform buffer words came from: the shader's layout of
+       * them and the buffers (mali_v7_ubo_bufs), which together give
+       * their sources (mali_v7_ubo_sources). */
+      uint32_t ubo_push_count, ubo_buf_count;
       uint64_t words[MALI_FAU_WORD_COUNT];
-      uint64_t ubo_src[2 * MALI_MAX_UBO_PUSH_FAUS];
+      struct mali_ubo_push_word ubo_push[MALI_MAX_UBO_PUSH_FAUS];
+      uint64_t ubo_addrs[MALI_MAX_DYNAMIC_UNIFORM_BUFFERS];
+      uint64_t ubo_ranges[MALI_MAX_DYNAMIC_UNIFORM_BUFFERS];
    } vs_fau_rec, fs_fau_rec;
    /* The bound index buffer's CPU view (mali_cmd_state.c), NULL when none. */
    const uint8_t *ib_cpu;
@@ -1110,6 +1115,9 @@ bool mali_jm_vary_heap(struct mali_cmd_buffer *cmd, const struct mali_jm_batch *
  * now: for each 32-bit half of each word, the address in its dynamic
  * uniform buffer, or 0 for one outside the buffer (copied as zero).
  * Returns how many: twice s->fau.ubo_push_count. */
+uint32_t mali_v7_ubo_bufs(const struct mali_shader *s, const struct mali_desc_state *desc,
+                          uint64_t addrs[MALI_MAX_DYNAMIC_UNIFORM_BUFFERS],
+                          uint64_t ranges[MALI_MAX_DYNAMIC_UNIFORM_BUFFERS]);
 uint32_t mali_v7_ubo_sources(const struct mali_shader *s, const struct mali_desc_state *desc,
                              uint64_t src[2 * MALI_MAX_UBO_PUSH_FAUS]);
 

@@ -1018,8 +1018,10 @@ fau_follows_tables(const struct fau_tables_key *k, const struct mali_v7_desc_tab
  * out the same: the same words written by the CPU (system values, push
  * constants and promoted constants, mali_cmd_gfx_fau_words, the
  * push-uniforms word taken as the kept block's own address), and its
- * uniform buffer words copied from the same addresses
- * (mali_v7_ubo_sources). A new pipeline marks both stages' blocks, and on v7
+ * uniform buffer words copied from the same addresses: the same layout of
+ * them and the same buffers (mali_v7_ubo_bufs). The words found here go
+ * into the block built instead (fau_build), unless it holds its own
+ * address. A new pipeline marks both stages' blocks, and on v7
  * a block with uniform buffer words costs a compute job in front of the
  * Vertex job to copy them in. ARMSX2 switches pipelines for most draws, but
  * often keeps the vertex shader (God of War's demo: 0.47 of the 0.88
@@ -1033,19 +1035,27 @@ fau_follows_tables(const struct fau_tables_key *k, const struct mali_v7_desc_tab
 static bool
 fau_keep(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
          const struct mali_graphics_sysvals *sv, uint64_t block,
-         const struct mali_v7_fau_record *rec)
+         const struct mali_v7_fau_record *rec, uint64_t words[MALI_FAU_WORD_COUNT],
+         bool *have_words)
 {
    const uint32_t total = s->fau.total_count;
+   *have_words = false;
    if (!block || !total || rec->total != total)
       return false;
-   uint64_t words[MALI_FAU_WORD_COUNT];
    MALI_PER_ARCH(cmd_gfx_fau_words)(s, sv, cmd->push_constants, sizeof(cmd->push_constants), NULL,
                                     block, words);
+   *have_words = true;
    if (memcmp(words, rec->words, total * sizeof(words[0])))
       return false;
-   uint64_t src[2 * MALI_MAX_UBO_PUSH_FAUS];
-   const uint32_t n = mali_v7_ubo_sources(s, &cmd->gfx.desc, src);
-   return n == rec->ubo_src_count && !memcmp(src, rec->ubo_src, n * sizeof(src[0]));
+   const uint32_t n = s->fau.ubo_push_count;
+   if (n != rec->ubo_push_count || memcmp(s->fau.ubo_push, rec->ubo_push, n * sizeof(rec->ubo_push[0])))
+      return false;
+   if (!n)
+      return true;
+   uint64_t addrs[MALI_MAX_DYNAMIC_UNIFORM_BUFFERS], ranges[MALI_MAX_DYNAMIC_UNIFORM_BUFFERS];
+   const uint32_t b = mali_v7_ubo_bufs(s, &cmd->gfx.desc, addrs, ranges);
+   return b == rec->ubo_buf_count && !memcmp(addrs, rec->ubo_addrs, b * sizeof(addrs[0])) &&
+          !memcmp(ranges, rec->ubo_ranges, b * sizeof(ranges[0]));
 }
 
 /* A new FAU block for the stage (MALI_PER_ARCH(cmd_gfx_fau) with its words
@@ -1053,7 +1063,8 @@ fau_keep(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
  * a shader without one. */
 static bool
 fau_build(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
-          const struct mali_graphics_sysvals *sv, struct mali_v7_fau_record *rec, uint64_t *out)
+          const struct mali_graphics_sysvals *sv, struct mali_v7_fau_record *rec,
+          const uint64_t words[MALI_FAU_WORD_COUNT], bool have_words, uint64_t *out)
 {
    const uint32_t total = s ? s->fau.total_count : 0;
    rec->total = 0;
@@ -1064,10 +1075,19 @@ fau_build(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
    struct mali_ptr p = mali_cmd_alloc(cmd, total * sizeof(uint64_t), 16);
    if (!p.cpu)
       return false;
-   MALI_PER_ARCH(cmd_gfx_fau_words)(s, sv, cmd->push_constants, sizeof(cmd->push_constants), NULL,
-                                    p.gpu, rec->words);
+   /* fau_keep's words, unless one of them is the block's own address. */
+   if (have_words &&
+       !BITSET_TEST(s->fau.used_sysvals,
+                    offsetof(struct mali_graphics_sysvals, common.push_uniforms) / MALI_FAU_WORD_SIZE))
+      memcpy(rec->words, words, total * sizeof(rec->words[0]));
+   else
+      MALI_PER_ARCH(cmd_gfx_fau_words)(s, sv, cmd->push_constants, sizeof(cmd->push_constants),
+                                       NULL, p.gpu, rec->words);
    memcpy(p.cpu, rec->words, total * sizeof(rec->words[0]));
-   rec->ubo_src_count = mali_v7_ubo_sources(s, &cmd->gfx.desc, rec->ubo_src);
+   const uint32_t n = s->fau.ubo_push_count;
+   rec->ubo_push_count = n;
+   memcpy(rec->ubo_push, s->fau.ubo_push, n * sizeof(rec->ubo_push[0]));
+   rec->ubo_buf_count = n ? mali_v7_ubo_bufs(s, &cmd->gfx.desc, rec->ubo_addrs, rec->ubo_ranges) : 0;
    rec->total = total;
    rec->cpu = p.cpu;
    *out = p.gpu | ((uint64_t)total << 56);
@@ -1214,10 +1234,12 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
        * take the place of fs.blend_descs, which v7 shaders never read). */
       mali_v7_desc_sysvals(&t->vs_tab, p->vs, sv.v7_desc.sets);
       sv.common.constant_data = p->vs->v7.data_mem.gpu_va;
-      if (fau_keep(cmd, p->vs, &sv, t->vs_fau, &t->vs_fau_rec)) {
+      uint64_t words[MALI_FAU_WORD_COUNT];
+      bool have_words;
+      if (fau_keep(cmd, p->vs, &sv, t->vs_fau, &t->vs_fau_rec, words, &have_words)) {
          cmd->jm.stats.fau_kept[0]++;
       } else {
-         if (!fau_build(cmd, p->vs, &sv, &t->vs_fau_rec, &v))
+         if (!fau_build(cmd, p->vs, &sv, &t->vs_fau_rec, words, have_words, &v))
             return false;
          cmd->jm.stats.fau[0]++;
          /* The RSD's preload.uniform_count is the shader's FAU word count;
@@ -1233,10 +1255,12 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
          mali_v7_desc_sysvals(&t->fs_tab, p->fs, sv.v7_desc.sets);
          sv.common.constant_data = p->fs->v7.data_mem.gpu_va;
       }
-      if (p->fs && fau_keep(cmd, p->fs, &sv, t->fs_fau, &t->fs_fau_rec)) {
+      uint64_t words[MALI_FAU_WORD_COUNT];
+      bool have_words = false;
+      if (p->fs && fau_keep(cmd, p->fs, &sv, t->fs_fau, &t->fs_fau_rec, words, &have_words)) {
          cmd->jm.stats.fau_kept[1]++;
       } else {
-         if (!fau_build(cmd, p->fs, &sv, &t->fs_fau_rec, &v))
+         if (!fau_build(cmd, p->fs, &sv, &t->fs_fau_rec, words, have_words, &v))
             return false;
          cmd->jm.stats.fau[1]++;
          assert(!p->fs || (v >> 56) == DIV_ROUND_UP(p->fs->info.fau.count, 2));

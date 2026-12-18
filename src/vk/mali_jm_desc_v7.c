@@ -792,6 +792,28 @@ build_ubo_copy_nir(struct mali_device *dev)
    return b.shader;
 }
 
+/*
+ * The dynamic uniform buffers a shader's pushed words come from, one per
+ * entry of its map (dyn_buf_or_none: the address with the bound offset
+ * applied and the range, 0 and 0 for none); returns their count. With the
+ * shader's layout of the words (s->fau.ubo_push) they decide every source
+ * mali_v7_ubo_sources finds, so a draw compares these few instead of the
+ * 2 x 64 addresses (mali_jm_cmd_draw_v7.c fau_keep). Equal raw values give
+ * equal sources; buffers that differ only where no word reads count as
+ * different, which only keeps fewer blocks.
+ */
+uint32_t
+mali_v7_ubo_bufs(const struct mali_shader *s, const struct mali_desc_state *desc,
+                 uint64_t addrs[MALI_MAX_DYNAMIC_UNIFORM_BUFFERS],
+                 uint64_t ranges[MALI_MAX_DYNAMIC_UNIFORM_BUFFERS])
+{
+   const uint32_t n = s->v7.dyn_ubo_count;
+   assert(n <= MALI_MAX_DYNAMIC_UNIFORM_BUFFERS);
+   for (uint32_t i = 0; i < n; i++)
+      dyn_buf_or_none(desc, s->desc.dyn_bufs.map[i], &addrs[i], &ranges[i]);
+   return n;
+}
+
 uint32_t
 mali_v7_ubo_sources(const struct mali_shader *s, const struct mali_desc_state *desc,
                     uint64_t src[2 * MALI_MAX_UBO_PUSH_FAUS])
