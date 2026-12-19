@@ -27,7 +27,14 @@ label=$1; shift
 ROM=${MBROM:?set MBROM to the ROM; its RetroArch state of slot 0 lies beside it}
 C=/home/ark/.config/retroarch/cores/azahar_libretro.so
 CORE=${CVCORE:-$C}
-for x in "$@"; do case $x in CORE=*) CORE=${x#CORE=};; UNCAP=*) UNCAP=${x#UNCAP=};; GPUHZ=*) GPUHZ=${x#GPUHZ=};; GRABS=*) GRABS=${x#GRABS=}; GRABS=${GRABS//,/ };; FRAMES=*) FRAMES=${x#FRAMES=};; MAXS=*) MAXS=${x#MAXS=};; GPUTRACE=*) GPUTRACE=${x#GPUTRACE=};; MEMMAX=*) MEMMAX=${x#MEMMAX=};; GAPS=*) GAPS=${x#GAPS=};; COREOPT=*) COREOPT=${x#COREOPT=};; esac; done
+for x in "$@"; do case $x in CORE=*) CORE=${x#CORE=};; UNCAP=*) UNCAP=${x#UNCAP=};; GPUHZ=*) GPUHZ=${x#GPUHZ=};; GRABS=*) GRABS=${x#GRABS=}; GRABS=${GRABS//,/ };; FRAMES=*) FRAMES=${x#FRAMES=};; MAXS=*) MAXS=${x#MAXS=};; GPUTRACE=*) GPUTRACE=${x#GPUTRACE=};; MEMMAX=*) MEMMAX=${x#MEMMAX=};; GAPS=*) GAPS=${x#GAPS=};; COREOPT=*) COREOPT=${x#COREOPT=};; WIN=*) WIN=${x#WIN=};; WINAFTER=*) WINAFTER=${x#WINAFTER=};; PERF=*) PERF=${x#PERF=};; FF=*) FF=${x#FF=};; COOL=*) COOL=${x#COOL=};; COOLWAIT=*) COOLWAIT=${x#COOLWAIT=};; esac; done
+wa=""; wb=""; [ -n "$WIN" ] && { wa=${WIN%-*}; wb=${WIN#*-}; }
+# perf: the one in PATH, else dArkOS's build in /home/ark/comptest/perf with its own libraries
+PERFCMD=perf
+if ! command -v perf > /dev/null && [ -x /home/ark/comptest/perf/perf ]; then
+  pl=$(find /home/ark/comptest/perf -name 'lib*.so*' 2>/dev/null | head -1)
+  PERFCMD="env LD_LIBRARY_PATH=${pl%/*} /home/ark/comptest/perf/perf"
+fi
 U=mbrun; T=/sys/kernel/tracing
 GPU=$(ls -d /sys/class/devfreq/*gpu* 2>/dev/null | head -1)
 RUNOFF=0x$(readelf -Ws --dyn-syms $CORE | awk '$8 == "retro_run" {print $2; exit}')
@@ -40,7 +47,7 @@ b=$(cat /sys/class/backlight/backlight/brightness); [ "$b" = 0 ] && [ -s /run/da
 while mountpoint -q $C; do sudo umount $C; done
 [ "$CORE" = "$C" ] || sudo mount --bind $CORE $C || exit 1
 # cool down a little between runs (on the charger it rarely gets below 65 C)
-for i in $(seq 1 40); do [ $(cat /sys/class/thermal/thermal_zone0/temp) -lt ${COOL:-66000} ] && break; sleep 3; done
+for i in $(seq 1 ${COOLWAIT:-40}); do [ $(cat /sys/class/thermal/thermal_zone0/temp) -lt ${COOL:-66000} ] && break; sleep 3; done
 t0=$(( $(cat /sys/class/thermal/thermal_zone0/temp) / 1000 ))
 cat > /tmp/cv.cfg <<CFG
 network_cmd_enable = "true"
@@ -50,6 +57,7 @@ savestate_auto_load = "false"
 savestate_auto_save = "false"
 CFG
 [ "$UNCAP" = 1 ] && echo 'video_vsync = "false"' >> /tmp/cv.cfg && echo 'audio_sync = "false"' >> /tmp/cv.cfg
+[ "$FF" = 1 ] && echo 'fastforward_ratio = "0.000000"' >> /tmp/cv.cfg
 # COREOPT=<key>=<value>[,...]: the run's core options are the user's (retroarch-core-options.cfg)
 # with these replaced, from a copy in /tmp (global_core_options, core_options_path); the user's
 # files are not touched. E.g. COREOPT=citra_async_shader_compilation=disabled.
@@ -68,8 +76,10 @@ sudo sh -c "[ -d $T/events ] || mount -t tracefs nodev $T; echo 0 > $T/tracing_o
 # GPUTRACE=1: kbase's job-slot starts and stops too (slot 0 fragment, 1 vertex/tiler/compute),
 # and the DRM flip events, kept in /tmp/cvtrace-<label>.txt with the frames
 [ -n "$GPUTRACE" ] && sudo sh -c "echo 1 > $T/events/mali/mali_job_slots_event/enable; echo 1 > $T/events/drm/drm_vblank_event_delivered/enable"
-envs=(); for x in "$@"; do case $x in CORE=*|GRABS=*|FRAMES=*|MAXS=*|GPUTRACE=*|UNCAP=*|GPUHZ=*|MEMMAX=*|GAPS=*|COREOPT=*) ;; *) envs+=(--setenv="$x");; esac; done
+envs=(); for x in "$@"; do case $x in CORE=*|GRABS=*|FRAMES=*|MAXS=*|GPUTRACE=*|UNCAP=*|GPUHZ=*|MEMMAX=*|GAPS=*|COREOPT=*|WIN=*|WINAFTER=*|PERF=*|COOL=*|COOLWAIT=*|FF=*) ;; *) envs+=(--setenv="$x");; esac; done
 [ -n "$MEMMAX" ] && envs+=(-p MemoryMax=$MEMMAX)
+# the launch, marked in the trace (its clock)
+sudo sh -c "echo mb-launch > $T/trace_marker"
 sudo systemd-run --quiet --unit=$U --uid=ark --gid=ark -p LimitNICE=-20 \
   -p WorkingDirectory=/home/ark --setenv=HOME=/home/ark --setenv=USER=ark "${envs[@]}" \
   bash -c "sudo perfmax '$ROM'; nice -n -19 /opt/retroarch/bin/retroarch -v -c /home/ark/.config/retroarch/retroarch.cfg --appendconfig /tmp/cv.cfg -L $C -e 0 '$ROM' > /tmp/cv.log 2>&1; sudo perfnorm"
@@ -77,10 +87,25 @@ fs=""; gs=""; n=0
 for i in $(seq 1 ${MAXS:-200}); do
   sleep 1
   n=$(sudo grep -c cv_run $T/trace)
+  if [ "$FF" = 1 ] && [ -z "$ff_sent" ] && [ $n -gt 30 ]; then
+    echo -n FAST_FORWARD > /dev/udp/127.0.0.1/55355 && ff_sent=1
+  fi
   if [ -n "$GPUHZ" ] && [ -z "$gpu_capped" ] && [ $n -gt 0 ]; then
     echo $GPUHZ | sudo tee $GPU/max_freq > /dev/null; gpu_capped=1
   fi
-  if [ $n -gt 60 ]; then
+  inwin=1
+  if [ -n "$WIN" ] && [ $n -gt 0 ] && { [ -n "$tf" ] || [ -z "$WINAFTER" ] || grep -a -q -E "$WINAFTER" /tmp/cv.log; }; then
+    [ -z "$tf" ] && tf=$SECONDS
+    el=$((SECONDS - tf)); inwin=0
+    if [ -z "$ws" ] && [ $el -ge $wa ]; then
+      ws=$(wc -l < /tmp/cv.log); fws=$n; pid=$(pgrep -x retroarch | head -1)
+      top -H -b -d $((wb - wa)) -n 2 -p $pid > /tmp/top-$label.txt 2>&1 &
+      [ "$PERF" = 1 ] && sudo $PERFCMD record -F 999 -p $pid -o /tmp/perf-$label.data -- sleep $((wb - wa)) > /tmp/perf-$label.log 2>&1 &
+    fi
+    [ -n "$ws" ] && [ -z "$we" ] && inwin=1
+    [ -n "$ws" ] && [ -z "$we" ] && [ $el -ge $wb ] && { we=$(wc -l < /tmp/cv.log); fwe=$n; }
+  fi
+  if [ $n -gt 60 ] && [ $inwin = 1 ]; then
     fs="$fs $(( $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq) / 1000 ))"
     gs="$gs $(cut -d@ -f1 $GPU/load 2>/dev/null)"
   fi
@@ -95,18 +120,30 @@ for i in $(seq 1 ${MAXS:-200}); do
     sudo ffmpeg -loglevel quiet -y -f kmsgrab -i - -frames:v 1 -vf hwdownload,format=$f,transpose=2,format=rgb24 -c:v ppm -f image2 /tmp/cvb-$gl_label.ppm
     sudo chmod 644 /tmp/cvb-$gl_label.ppm 2>/dev/null
   fi
-  [ $n -ge ${FRAMES:-670} ] && [ -z "$GRABS_LEFT" ] && break
+  if [ -n "$WIN" ]; then
+    [ -n "$we" ] && [ $((SECONDS - tf)) -ge $((wb + 2)) ] && [ -z "$GRABS_LEFT" ] && break
+  else
+    [ $n -ge ${FRAMES:-670} ] && [ -z "$GRABS_LEFT" ] && break
+  fi
 done
+wait
+[ -n "$ws" ] && sed -n "$((ws + 1)),${we:-\$}p" /tmp/cv.log | grep -a 'malisx2 cpu' > /tmp/cpuwin-$label.txt
 sudo sh -c "echo 0 > $T/tracing_on; echo 0 > $T/events/uprobes/cv_run/enable"
 [ -n "$gpu_capped" ] && echo 900000000 | sudo tee $GPU/max_freq > /dev/null
 [ -n "$GPUTRACE" ] && { sudo sh -c "echo 0 > $T/events/mali/mali_job_slots_event/enable; echo 0 > $T/events/drm/drm_vblank_event_delivered/enable"; sudo cat $T/trace > /tmp/cvtrace-$label.txt; }
-res=$(sudo grep cv_run $T/trace | awk -v gaps="$GAPS" '
+res=$(sudo grep -a -E 'cv_run|mb-launch' $T/trace | awk -v gaps="$GAPS" -v wa="$wa" -v wb="$wb" -v fws="$fws" -v fwe="$fwe" '
+  /mb-launch/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+:$/) tl = substr($i, 1, length($i) - 1) + 0; next }
   { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+:$/) { t[++n] = substr($i, 1, length($i) - 1) + 0; break } }
   END { s1 = (n >= 360) ? 300 / (t[360] - t[60]) : 0; s2 = (n >= 660) ? 300 / (t[660] - t[360]) : 0
-        printf "frames %d | fps 60-360 %.2f | 360-660 %.2f", n, s1, s2
+        if (wa != "" && fws > 0 && fwe > fws && fwe <= n)
+          printf "frames %d | fps %d-%ds %.2f (frames %d-%d)", n, wa, wb, (fwe - fws) / (t[fwe] - t[fws]), fws, fwe
+        else if (wa != "") { c = 0; for (i = 1; i <= n; i++) if (t[i] >= t[1] + wa && t[i] < t[1] + wb) c++
+          printf "frames %d | fps %d-%ds %.2f", n, wa, wb, c / (wb - wa) }
+        else printf "frames %d | fps 60-360 %.2f | 360-660 %.2f", n, s1, s2
         if (gaps) { s3 = (n > 1000) ? (n - 660) / (t[n] - t[660]) : 0; mx = 0; c = 0
           for (i = 61; i <= n; i++) { d = t[i] - t[i - 1]; if (d > mx) mx = d; if (d > 0.05) c++ }
-          printf " | 660-end %.2f | max gap %.0f ms | gaps over 50 ms %d", s3, mx * 1000, c } }')
+          printf " | 660-end %.2f | max gap %.0f ms | gaps over 50 ms %d", s3, mx * 1000, c }
+        if (n >= 60 && tl) printf " | frame 1 at %.1f s, 60 at %.1f s", t[1] - tl, t[60] - tl }')
 sudo sh -c "echo > $T/trace; echo > $T/uprobe_events"
 mhz=$(echo $fs | awk '{for(i=1;i<=NF;i++) s+=$i; if (NF) printf "%.0f", s/NF}')
 gl=$(echo $gs | awk '{for(i=1;i<=NF;i++) s+=$i; if (NF) printf "%.0f", s/NF}')
