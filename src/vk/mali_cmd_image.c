@@ -456,7 +456,13 @@ copy_to_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsigned
       .level = level,
       .layer = layer,
 #if PAN_ARCH < 9
-      .format = target_format,
+      /* In the format the plane is read in (copy_read_format): a BGR plane
+       * (B5G6R5, B8G8R8A8) in its RGB twin. The shader's colour holds the
+       * block's components in stored order, and the plane's own format
+       * would swap red and blue through the render target's swizzle (a
+       * buffer upload of VK_FORMAT_R5G6B5_UNORM_PACK16 sampled with red and
+       * blue swapped). */
+      .format = depth ? target_format : copy_read_format(img, plane),
 #else
       .format = uint_format(elem),
 #endif

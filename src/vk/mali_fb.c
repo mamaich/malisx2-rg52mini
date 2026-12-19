@@ -982,8 +982,14 @@ pack_rt_afbc(const struct mali_render_state *r, const struct mali_fb_target *t, 
 #if PAN_ARCH < 9
    const enum pipe_format pf = t->image->planes[t->plane].format;
    const uint32_t row_blocks = row / (MALI_AFBC_HEADER_BYTES * mali_afbc_header_tile_sbs(pf));
+   /* The plane's format, the 32-bit colour mode of an AFBC depth plane, or
+    * the RGB twin of a BGR plane, in which the copy pass writes it
+    * (mali_cmd_image.c copy_to_afbc). */
    assert(util_format_linear(t->format) == util_format_linear(pf) ||
-          (pf == PIPE_FORMAT_Z32_FLOAT && t->format == PIPE_FORMAT_R8G8B8A8_UNORM));
+          (pf == PIPE_FORMAT_Z32_FLOAT && t->format == PIPE_FORMAT_R8G8B8A8_UNORM) ||
+          (util_format_linear(pf) == PIPE_FORMAT_B8G8R8A8_UNORM &&
+           t->format == PIPE_FORMAT_R8G8B8A8_UNORM) ||
+          (pf == PIPE_FORMAT_B5G6R5_UNORM && t->format == PIPE_FORMAT_R5G6B5_UNORM));
 #endif
 
    pan_cast_and_pack(out, AFBC_RGB_RENDER_TARGET, cfg) {
