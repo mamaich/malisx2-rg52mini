@@ -250,6 +250,16 @@ compile_one(const char *path)
    print_stats("main", &info.stats);
    if (nir->info.stage == MESA_SHADER_VERTEX && info.vs.idvs && info.vs.secondary_enable)
       print_stats("var", &info.stats_idvs_varying);
+   /* NIRC_PARTS=1: FNV-1a of the position half of an IDVS vertex shader
+    * (before secondary_offset), its FAU words and the outputs written */
+   if (getenv("NIRC_PARTS") && nir->info.stage == MESA_SHADER_VERTEX && info.vs.idvs) {
+      const unsigned end = info.vs.secondary_enable ? info.vs.secondary_offset : binary.size;
+      uint64_t ph = 0xcbf29ce484222325ull;
+      for (unsigned i = 0; i < end; ++i)
+         ph = (ph ^ ((const uint8_t *)binary.data)[i]) * 0x100000001b3ull;
+      printf(" | pos %u B %016llx fau %u outs %llx", end, (unsigned long long)ph,
+             info.fau.count, (unsigned long long)nir->info.outputs_written);
+   }
    printf("\n");
    fflush(stdout);
 

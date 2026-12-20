@@ -2,7 +2,8 @@
 # emulated frame intervals (retro_run) by refresh periods, DRM flips, and the GPU's idle gaps
 # (neither job slot running): how many end within 2 ms after a flip, i.e. the GPU waited for it.
 import re, sys, collections
-pat = re.compile(r"^\s*(\S+)-(\d+)\s+\[\d+\]\s+\S+\s+([\d.]+): (\w+): (.*)$")
+# the thread's name may hold spaces ("Pipeline worker" takes kbase's interrupts too)
+pat = re.compile(r"^\s*(.+)-(\d+)\s+\[\d+\]\s+\S+\s+([\d.]+): (\w+): (.*)$")
 frames, flips, ev = [], [], []
 for line in open(sys.argv[1]):
     m = pat.match(line)

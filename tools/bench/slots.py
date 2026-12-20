@@ -1,7 +1,8 @@
 # slots.py <trace>: per kbase job slot, how busy the GPU is between frames 360 and 660 of the bench
 import re, sys, collections
 ev = []; frames = []
-pat = re.compile(r"^\s*(\S+)-(\d+)\s+\[\d+\]\s+\S+\s+([\d.]+): (\w+): (.*)$")
+# the thread's name may hold spaces ("Pipeline worker" takes kbase's interrupts too)
+pat = re.compile(r"^\s*(.+)-(\d+)\s+\[\d+\]\s+\S+\s+([\d.]+): (\w+): (.*)$")
 for line in open(sys.argv[1]):
     m = pat.match(line)
     if not m: continue

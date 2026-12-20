@@ -1,6 +1,7 @@
 # overlap.py <trace>: per frame, time both slots run together, one alone, or the GPU idles (frames 360-660)
 import re, sys
-pat = re.compile(r"^\s*(\S+)-(\d+)\s+\[\d+\]\s+\S+\s+([\d.]+): (\w+): (.*)$")
+# the thread's name may hold spaces ("Pipeline worker" takes kbase's interrupts too)
+pat = re.compile(r"^\s*(.+)-(\d+)\s+\[\d+\]\s+\S+\s+([\d.]+): (\w+): (.*)$")
 ev = []; frames = []
 for line in open(sys.argv[1]):
     m = pat.match(line)

@@ -22,12 +22,27 @@
 #   MEMMAX=<size>     MemoryMax of the run's unit, to see the emulator under less memory.
 #   GAPS=1            also the frame rate from frame 660 to the end, the longest gap between frames
 #                     and the gaps over 50 ms (stalls).
-# The emulator's log is /tmp/cv-<label>.log.
+#   WIN=<a>-<b>       measure seconds a to b after the first frame instead of frames 60-660 (the
+#                     run ends at b + 2): fps, CPU MHz and GPU load in the window, the threads' CPU
+#                     over it (top -H, /tmp/top-<label>.txt) and the log lines written in it
+#                     (/tmp/cpuwin-<label>.txt).
+#   WINAFTER=<regex>  the window's clock starts at the first frame after the log has a line matching
+#                     it (Azahar's "Preload:": while it compiles, retro_run returns at once).
+#   HWC=1             (with WIN) the GPU's hardware counters over the window: /tmp/mhwc (built from
+#                     tools/hwcnt/mhwc.c) writes /tmp/hwc-<label>.txt, with "F <frames in the
+#                     window>" at the end for hwc-ana.py and hwsum.py.
+#   PERF=1            (with WIN) a perf profile of the process over the window,
+#                     /tmp/perf-<label>.data.
+#   COOL=<m°C>, COOLWAIT=<checks 3 s apart>  how cool the SoC gets before the run (66000, 40).
+#   FF=1              fast-forward without a ratio limit from frame 30 on (RetroArch's
+#                     FAST_FORWARD network command), for a core that holds 60 fps by itself.
+# The result line ends with when frames 1 and 60 came, in seconds after the launch (the load, any
+# shader preload and cold compiles). The emulator's log is /tmp/cv-<label>.log.
 label=$1; shift
 ROM=${MBROM:?set MBROM to the ROM; its RetroArch state of slot 0 lies beside it}
 C=/home/ark/.config/retroarch/cores/azahar_libretro.so
 CORE=${CVCORE:-$C}
-for x in "$@"; do case $x in CORE=*) CORE=${x#CORE=};; UNCAP=*) UNCAP=${x#UNCAP=};; GPUHZ=*) GPUHZ=${x#GPUHZ=};; GRABS=*) GRABS=${x#GRABS=}; GRABS=${GRABS//,/ };; FRAMES=*) FRAMES=${x#FRAMES=};; MAXS=*) MAXS=${x#MAXS=};; GPUTRACE=*) GPUTRACE=${x#GPUTRACE=};; MEMMAX=*) MEMMAX=${x#MEMMAX=};; GAPS=*) GAPS=${x#GAPS=};; COREOPT=*) COREOPT=${x#COREOPT=};; WIN=*) WIN=${x#WIN=};; WINAFTER=*) WINAFTER=${x#WINAFTER=};; PERF=*) PERF=${x#PERF=};; FF=*) FF=${x#FF=};; COOL=*) COOL=${x#COOL=};; COOLWAIT=*) COOLWAIT=${x#COOLWAIT=};; esac; done
+for x in "$@"; do case $x in CORE=*) CORE=${x#CORE=};; UNCAP=*) UNCAP=${x#UNCAP=};; GPUHZ=*) GPUHZ=${x#GPUHZ=};; GRABS=*) GRABS=${x#GRABS=}; GRABS=${GRABS//,/ };; FRAMES=*) FRAMES=${x#FRAMES=};; MAXS=*) MAXS=${x#MAXS=};; GPUTRACE=*) GPUTRACE=${x#GPUTRACE=};; MEMMAX=*) MEMMAX=${x#MEMMAX=};; GAPS=*) GAPS=${x#GAPS=};; COREOPT=*) COREOPT=${x#COREOPT=};; WIN=*) WIN=${x#WIN=};; HWC=*) HWC=${x#HWC=};; WINAFTER=*) WINAFTER=${x#WINAFTER=};; PERF=*) PERF=${x#PERF=};; FF=*) FF=${x#FF=};; COOL=*) COOL=${x#COOL=};; COOLWAIT=*) COOLWAIT=${x#COOLWAIT=};; esac; done
 wa=""; wb=""; [ -n "$WIN" ] && { wa=${WIN%-*}; wb=${WIN#*-}; }
 # perf: the one in PATH, else dArkOS's build in /home/ark/comptest/perf with its own libraries
 PERFCMD=perf
@@ -76,7 +91,7 @@ sudo sh -c "[ -d $T/events ] || mount -t tracefs nodev $T; echo 0 > $T/tracing_o
 # GPUTRACE=1: kbase's job-slot starts and stops too (slot 0 fragment, 1 vertex/tiler/compute),
 # and the DRM flip events, kept in /tmp/cvtrace-<label>.txt with the frames
 [ -n "$GPUTRACE" ] && sudo sh -c "echo 1 > $T/events/mali/mali_job_slots_event/enable; echo 1 > $T/events/drm/drm_vblank_event_delivered/enable"
-envs=(); for x in "$@"; do case $x in CORE=*|GRABS=*|FRAMES=*|MAXS=*|GPUTRACE=*|UNCAP=*|GPUHZ=*|MEMMAX=*|GAPS=*|COREOPT=*|WIN=*|WINAFTER=*|PERF=*|COOL=*|COOLWAIT=*|FF=*) ;; *) envs+=(--setenv="$x");; esac; done
+envs=(); for x in "$@"; do case $x in CORE=*|GRABS=*|FRAMES=*|MAXS=*|GPUTRACE=*|UNCAP=*|GPUHZ=*|MEMMAX=*|GAPS=*|COREOPT=*|WIN=*|HWC=*|WINAFTER=*|PERF=*|COOL=*|COOLWAIT=*|FF=*) ;; *) envs+=(--setenv="$x");; esac; done
 [ -n "$MEMMAX" ] && envs+=(-p MemoryMax=$MEMMAX)
 # the launch, marked in the trace (its clock)
 sudo sh -c "echo mb-launch > $T/trace_marker"
@@ -100,6 +115,7 @@ for i in $(seq 1 ${MAXS:-200}); do
     if [ -z "$ws" ] && [ $el -ge $wa ]; then
       ws=$(wc -l < /tmp/cv.log); fws=$n; pid=$(pgrep -x retroarch | head -1)
       top -H -b -d $((wb - wa)) -n 2 -p $pid > /tmp/top-$label.txt 2>&1 &
+      [ "$HWC" = 1 ] && sudo sh -c "/tmp/mhwc 0 $((wb - wa)) > /tmp/hwc-$label.txt 2> /tmp/hwc-$label.err" &
       [ "$PERF" = 1 ] && sudo $PERFCMD record -F 999 -p $pid -o /tmp/perf-$label.data -- sleep $((wb - wa)) > /tmp/perf-$label.log 2>&1 &
     fi
     [ -n "$ws" ] && [ -z "$we" ] && inwin=1
@@ -129,6 +145,7 @@ done
 wait
 [ -n "$ws" ] && sed -n "$((ws + 1)),${we:-\$}p" /tmp/cv.log | grep -a 'malisx2 cpu' > /tmp/cpuwin-$label.txt
 sudo sh -c "echo 0 > $T/tracing_on; echo 0 > $T/events/uprobes/cv_run/enable"
+[ "$HWC" = 1 ] && [ -n "$fwe" ] && echo "F $((fwe - fws))" | sudo tee -a /tmp/hwc-$label.txt > /dev/null
 [ -n "$gpu_capped" ] && echo 900000000 | sudo tee $GPU/max_freq > /dev/null
 [ -n "$GPUTRACE" ] && { sudo sh -c "echo 0 > $T/events/mali/mali_job_slots_event/enable; echo 0 > $T/events/drm/drm_vblank_event_delivered/enable"; sudo cat $T/trace > /tmp/cvtrace-$label.txt; }
 res=$(sudo grep -a -E 'cv_run|mb-launch' $T/trace | awk -v gaps="$GAPS" -v wa="$wa" -v wb="$wb" -v fws="$fws" -v fwe="$fwe" '
