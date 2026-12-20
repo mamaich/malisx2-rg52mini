@@ -12,7 +12,9 @@
  *    subqueue like the buffer copies (the blob copies with compute too).
  *    Their surface offsets are 32-bit unless the copy reaches 4 GiB from a
  *    surface's base (surface_fits32), which an 8 GiB allocation allows.
- *    Compressed images copy whole blocks. Aligned tiled 32-bit colour
+ *    Compressed images copy whole blocks. Between two tiled surfaces
+ *    aligned 4x4 or 8x8 groups of blocks move as 16-byte pieces
+ *    (MALI_META_COPY_GROUP4/8). Aligned tiled 32-bit colour
  *    readbacks use a texture fetch to do the tile addressing.
  *  - vkCmdClearColorImage, vkCmdClearDepthStencilImage: a render pass per
  *    mip level that clears through the tile buffer and draws nothing, so
@@ -199,6 +201,56 @@ dispatch_copy(struct mali_cmd_buffer *cmd, const struct copy_surface *src, int s
                                    DIV_ROUND_UP(qh, MALI_META_COPY_WG), layers};
       MALI_PER_ARCH(cmd_dispatch_shader)(cmd, q, NULL, &qp, sizeof(qp), qbase, qgroups);
       const uint32_t cw = qw * 4, ch = qh * 4;
+      if (cw < w_blocks)
+         dispatch_copy(cmd, src, sx + cw, sy, dst, dx + cw, dy, w_blocks - cw, h_blocks, layers);
+      if (ch < h_blocks)
+         dispatch_copy(cmd, src, sx, sy + ch, dst, dx, dy + ch, cw, h_blocks - ch, layers);
+      return;
+   }
+
+   /* Tiled -> tiled at aligned spots: whole 8x8 (blocks of up to 4 bytes)
+    * or 4x4 groups (up to 8 bytes), the ragged right and bottom edges
+    * through the smaller groups or the per-block copy below. A group must
+    * fit in a tile on both sides (compressed surfaces have 4x4-block
+    * tiles). 16-byte blocks stay one per invocation, a 16-byte piece
+    * already: on the Mali-G52 (cptest, 20.12.2026) their 4x4 groups were
+    * slower, BC3 240x400 0.63 -> 0.97 ms. */
+   for (unsigned side_log2 = 3; side_log2 >= 2; side_log2--) {
+      const unsigned side = 1u << side_log2, m = side - 1;
+      if (src->tile_shift < side_log2 || dst->tile_shift < side_log2 ||
+          ((sx | sy | dx | dy) & m) || w_blocks < side || h_blocks < side || bytes > 8 ||
+          (side_log2 == 3 && bytes > 4))
+         continue;
+      const struct mali_meta_copy_key gk = {
+         .kind = side_log2 == 3 ? MALI_META_COPY_GROUP8 : MALI_META_COPY_GROUP4,
+         .elem_log2 = util_logbase2(bytes),
+         .wide = wide,
+      };
+      const struct mali_shader *g = MALI_PER_ARCH(meta_copy_shader)(cmd, &gk);
+      if (!g)
+         return;
+      const uint32_t gw = w_blocks >> side_log2, gh = h_blocks >> side_log2;
+      struct mali_meta_copy_push gp = {
+         .src = src->base,
+         .dst = dst->base,
+         .src_layer_stride = src->layer_stride,
+         .dst_layer_stride = dst->layer_stride,
+         .src_row_stride = src->row_stride,
+         .dst_row_stride = dst->row_stride,
+         .src_x = sx,
+         .src_y = sy,
+         .dst_x = dx,
+         .dst_y = dy,
+         .width = gw,
+         .height = gh,
+         .src_tile_shift = src->tile_shift,
+         .dst_tile_shift = dst->tile_shift,
+      };
+      const uint32_t gbase[3] = {0, 0, 0};
+      const uint32_t ggroups[3] = {DIV_ROUND_UP(gw, MALI_META_COPY_WG),
+                                   DIV_ROUND_UP(gh, MALI_META_COPY_WG), layers};
+      MALI_PER_ARCH(cmd_dispatch_shader)(cmd, g, NULL, &gp, sizeof(gp), gbase, ggroups);
+      const uint32_t cw = gw << side_log2, ch = gh << side_log2;
       if (cw < w_blocks)
          dispatch_copy(cmd, src, sx + cw, sy, dst, dx + cw, dy, w_blocks - cw, h_blocks, layers);
       if (ch < h_blocks)

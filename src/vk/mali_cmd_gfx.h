@@ -929,6 +929,15 @@ enum mali_meta_copy_kind {
     * in blocks; a row whose width is not a multiple of 4 ends in an
     * invocation that stores fewer. */
    MALI_META_COPY_TEX_X4,
+   /* Tiled -> tiled (tile shift at least 2 or 3 on both sides), one
+    * aligned 4x4 (GROUP4, blocks of at most 8 bytes) or 8x8 (GROUP8, at
+    * most 4 bytes) group of blocks per invocation. The low bits of x and y make the low bits
+    * of a block's index in its tile, so an aligned group is 16 (64) blocks
+    * in a row in memory, in the same order on both sides: the invocation
+    * moves it in 16-byte pieces. width and height in the push are in
+    * groups; src_x, src_y, dst_x and dst_y must be multiples of the side. */
+   MALI_META_COPY_GROUP4,
+   MALI_META_COPY_GROUP8,
    MALI_META_COPY_KIND_COUNT,
 };
 

@@ -1372,12 +1372,56 @@ build_copy_quad(nir_builder *b, const struct mali_meta_copy_key *key, nir_def *g
    nir_pop_if(b, NULL);
 }
 
+/*
+ * GROUP4, GROUP8 (mali_meta_copy_kind): an aligned group of blocks as
+ * 16-byte pieces, four loads in flight before their stores (16 data
+ * registers, so the shader stays in the 32-register mode). The idea and
+ * the numbers are from TheGammaSqueeze's g52 branch (f7d4740): on the
+ * Mali-G52 a 240x400 RGBA8 copy took 1.07 ms one block per invocation and
+ * 0.29 ms in groups.
+ */
+static void
+build_copy_group(nir_builder *b, const struct mali_meta_copy_key *key, nir_def *gx, nir_def *gy,
+                 nir_def *gz)
+{
+   const unsigned elem = copy_elem(key);
+   const unsigned side_log2 = key->kind == MALI_META_COPY_GROUP8 ? 3 : 2;
+   /* At least 16 bytes: 16 blocks of at least one byte. */
+   const unsigned pieces = (elem << (2 * side_log2)) / 16;
+   nir_def *w = copy_push(b, 32, COPY_PUSH(width));
+   nir_def *h = copy_push(b, 32, COPY_PUSH(height));
+
+   nir_push_if(b, nir_iand(b, nir_ult(b, gx, w), nir_ult(b, gy, h)));
+   {
+      nir_def *qx = nir_ishl_imm(b, gx, side_log2), *qy = nir_ishl_imm(b, gy, side_log2);
+      nir_def *sa = surface_addr(
+         b, copy_push(b, 64, COPY_PUSH(src)), copy_push(b, 64, COPY_PUSH(src_layer_stride)),
+         copy_push(b, 32, COPY_PUSH(src_row_stride)),
+         nir_iadd(b, qx, copy_push(b, 32, COPY_PUSH(src_x))),
+         nir_iadd(b, qy, copy_push(b, 32, COPY_PUSH(src_y))), gz,
+         copy_push(b, 32, COPY_PUSH(src_tile_shift)), elem, key->wide);
+      nir_def *da = copy_dst_addr(b, qx, qy, gz, elem, key->wide, false);
+      for (unsigned i = 0; i < pieces; i += 4) {
+         nir_def *v[4];
+         const unsigned n = MIN2(4, pieces - i);
+         for (unsigned j = 0; j < n; j++)
+            v[j] = nir_load_global(b, 4, 32, nir_iadd_imm(b, sa, (i + j) * 16), .align_mul = 16);
+         for (unsigned j = 0; j < n; j++)
+            nir_store_global(b, v[j], nir_iadd_imm(b, da, (i + j) * 16), .write_mask = 0xf,
+                             .align_mul = 16);
+      }
+   }
+   nir_pop_if(b, NULL);
+}
+
 nir_shader *
 MALI_PER_ARCH(meta_copy_nir)(struct mali_device *dev, const struct mali_meta_copy_key *key)
 {
    const char *kind = key->kind == MALI_META_COPY_QUAD     ? "quad"
                       : key->kind == MALI_META_COPY_TEX    ? "tex"
                       : key->kind == MALI_META_COPY_TEX_X4 ? "tex_x4_"
+                      : key->kind == MALI_META_COPY_GROUP4 ? "group4x4_"
+                      : key->kind == MALI_META_COPY_GROUP8 ? "group8x8_"
                                                            : "image";
    nir_builder bld = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, MALI_PER_ARCH(shader_nir_options)(dev, MESA_SHADER_COMPUTE),
@@ -1393,6 +1437,8 @@ MALI_PER_ARCH(meta_copy_nir)(struct mali_device *dev, const struct mali_meta_cop
       build_copy_quad(b, key, gx, gy, gz);
    else if (key->kind == MALI_META_COPY_TEX_X4)
       build_copy_tex_x4(b, key, gx, gy, gz);
+   else if (key->kind == MALI_META_COPY_GROUP4 || key->kind == MALI_META_COPY_GROUP8)
+      build_copy_group(b, key, gx, gy, gz);
    else
       build_copy(b, key, gx, gy, gz);
    return b->shader;
@@ -1407,6 +1453,8 @@ MALI_PER_ARCH(meta_copy_shader)(struct mali_cmd_buffer *cmd, const struct mali_m
    assert(key->kind < MALI_META_COPY_KIND_COUNT && key->elem_log2 < 5 &&
           key->fmt < MALI_META_COPY_FMT_COUNT);
    assert(key->kind != MALI_META_COPY_QUAD || key->elem_log2 < 3);
+   assert(key->kind != MALI_META_COPY_GROUP4 || key->elem_log2 < 4);
+   assert(key->kind != MALI_META_COPY_GROUP8 || key->elem_log2 < 3);
 #if PAN_ARCH < 9
    const bool tex = key->kind == MALI_META_COPY_TEX || key->kind == MALI_META_COPY_TEX_X4;
    assert(tex == (key->fmt != MALI_META_COPY_FMT_RAW));
