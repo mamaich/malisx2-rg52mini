@@ -366,7 +366,7 @@ add_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, const struct mali_
    const uint32_t groups[3] = {1, 1, 1};
    const uint32_t local[3] = {IRANGE_WG, 1, 1};
    const uint64_t fau =
-      mali_compute_fau(cmd, s, NULL, push, sizeof(*push), base, groups) & BITFIELD64_MASK(56);
+      mali_compute_fau(cmd, s, NULL, NULL, push, sizeof(*push), base, groups) & BITFIELD64_MASK(56);
    const uint64_t tsd = mali_v7_copy_tsd(cmd, s, groups);
    if (vk_command_buffer_has_error(&cmd->vk) || !tsd || (s->fau.total_count && !fau))
       return false;
