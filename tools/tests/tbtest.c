@@ -3,7 +3,10 @@
  * 1024 random texels (R32G32B32A32_SFLOAT, R32G32_SFLOAT, R8G8B8A8_UNORM,
  * R16G16_SFLOAT, R32_UINT, R8G8B8A8_SINT, B8G8R8A8_UNORM, a storage texel
  * buffer read by imageLoad, an array of 20 of which one is chosen by a push
- * constant and one by the constant index 17) are read by texelFetch in the
+ * constant and one by the constant index 17; R8_UINT, R16_UINT,
+ * R8G8B8A8_UINT and R32G32_UINT, the formats of Dolphin's palettes and
+ * texture decoding, and a palette lookup through two of them) are read by
+ * texelFetch in the
  * fragment shader of a 64x17 R32G32B32A32_UINT target: pixel (x, y) reads
  * texel y * 64 + x and writes its bits, one pipeline per case (tb.frag,
  * specialization constant CASE). Texels 0-1023 must match the CPU's
@@ -38,7 +41,8 @@
 #define H 17
 #define N 1024 /* texels in each buffer; pixels W * H = 1088 */
 #define NARR 20
-#define NCASES 11
+#define NCASES 16
+#define NBIND 13 /* bindings of the set; binding 8 is the array */
 
 #define CHECK(x)                                                                       \
    do {                                                                                \
@@ -187,12 +191,15 @@ static float f4[N][4], f2[N][2], img[N][4], arr[NARR][N][4];
 static uint8_t u8[N][4], bgra[N][4];
 static int8_t s8[N][4];
 static uint16_t h2[N][2];
-static uint32_t u32[N];
+static uint32_t u32[N], rg32[N][2];
+static uint8_t r8[N];
+static uint16_t r16[N];
 
 static const char *case_name[NCASES] = {
    "R32G32B32A32_SFLOAT", "R32G32_SFLOAT", "R8G8B8A8_UNORM", "R16G16_SFLOAT",
    "R32_UINT", "R8G8B8A8_SINT", "B8G8R8A8_UNORM", "storage R32G32B32A32_SFLOAT",
    "array[push constant 5]", "array[17]", "two fetches, .yx and .x",
+   "R8_UINT", "R16_UINT", "R8G8B8A8_UINT", "R32G32_UINT", "palette lookup R8 -> R16, RGBA8",
 };
 
 /* What pixel i of a case must hold; tol: how many ulp a component may be off. */
@@ -241,9 +248,27 @@ expect(int c, int i, uint32_t w[4], int *tol)
       for (int k = 0; k < 4; k++)
          w[k] = fbits(arr[17][i][k]);
       break;
-   default:
+   case 10:
       w[0] = fbits(f4[i][1]), w[1] = fbits(f2[1023 - i][0]), w[2] = 0, w[3] = fbits(f4[i][0]);
       break;
+   case 11:
+      w[0] = r8[i], w[1] = 0, w[2] = 0, w[3] = 1;
+      break;
+   case 12:
+      w[0] = r16[i], w[1] = 0, w[2] = 0, w[3] = 1;
+      break;
+   case 13:
+      for (int k = 0; k < 4; k++)
+         w[k] = u8[i][k];
+      break;
+   case 14:
+      w[0] = rg32[i][0], w[1] = rg32[i][1], w[2] = 0, w[3] = 1;
+      break;
+   default: { /* r8[i] indexes r16 and, times 3 plus 1, u8: both in bounds (255 * 3 + 1 < N) */
+      const unsigned idx = r8[i];
+      w[0] = r16[idx], w[1] = u8[idx * 3 + 1][1], w[2] = u8[idx * 3 + 1][2], w[3] = idx;
+      break;
+   }
    }
 }
 
@@ -302,6 +327,7 @@ main(int argc, char **argv)
          h2[i][k] = h;
       }
       u32[i] = rnd();
+      r8[i] = rnd(), r16[i] = rnd(), rg32[i][0] = rnd(), rg32[i][1] = rnd();
    }
    for (int a = 0; a < NARR; a++)
       for (int i = 0; i < N; i++)
@@ -314,7 +340,16 @@ main(int argc, char **argv)
    skip[6] = !have_bgra;
    skip[7] = !supported(VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT);
 
-   struct tbuf tb[8];
+   /* The formats of cases 11-14; a case whose format the driver does not offer is skipped
+    * (its view is made in R8G8B8A8_UNORM, to fill the binding) */
+   static const VkFormat ufmt[4] = {VK_FORMAT_R8_UINT, VK_FORMAT_R16_UINT,
+                                    VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R32G32_UINT};
+   bool have_u[4];
+   for (int k = 0; k < 4; k++)
+      have_u[k] = supported(ufmt[k], uni), skip[11 + k] = !have_u[k];
+   skip[15] = !have_u[0] || !have_u[1] || !have_u[2];
+
+   struct tbuf tb[NBIND];
    tb[0] = make_tbuf(f4, sizeof(f4), VK_FORMAT_R32G32B32A32_SFLOAT);
    tb[1] = make_tbuf(f2, sizeof(f2), VK_FORMAT_R32G32_SFLOAT);
    tb[2] = make_tbuf(u8, sizeof(u8), VK_FORMAT_R8G8B8A8_UNORM);
@@ -324,6 +359,11 @@ main(int argc, char **argv)
    tb[6] = make_tbuf(bgra, sizeof(bgra),
                      have_bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM);
    tb[7] = make_tbuf(img, sizeof(img), VK_FORMAT_R32G32B32A32_SFLOAT);
+   tb[8] = tb[0]; /* binding 8 is the array, below */
+   tb[9] = make_tbuf(r8, sizeof(r8), have_u[0] ? ufmt[0] : VK_FORMAT_R8G8B8A8_UNORM);
+   tb[10] = make_tbuf(r16, sizeof(r16), have_u[1] ? ufmt[1] : VK_FORMAT_R8G8B8A8_UNORM);
+   tb[11] = make_tbuf(u8, sizeof(u8), have_u[2] ? ufmt[2] : VK_FORMAT_R8G8B8A8_UNORM);
+   tb[12] = make_tbuf(rg32, sizeof(rg32), have_u[3] ? ufmt[3] : VK_FORMAT_R8G8B8A8_UNORM);
    struct tbuf ta[NARR];
    VkBufferView av[NARR];
    for (int a = 0; a < NARR; a++) {
@@ -332,8 +372,8 @@ main(int argc, char **argv)
    }
 
    /* Descriptors */
-   VkDescriptorSetLayoutBinding lb[9];
-   for (int i = 0; i < 9; i++)
+   VkDescriptorSetLayoutBinding lb[NBIND];
+   for (int i = 0; i < NBIND; i++)
       lb[i] = (VkDescriptorSetLayoutBinding){
          .binding = i, .descriptorCount = i == 8 ? NARR : 1,
          .descriptorType = i == 7 ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
@@ -341,13 +381,13 @@ main(int argc, char **argv)
          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
       };
    VkDescriptorSetLayoutCreateInfo dslci = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 9,
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = NBIND,
       .pBindings = lb,
    };
    VkDescriptorSetLayout dsl;
    CHECK(vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl));
    VkDescriptorPoolSize ps[2] = {
-      {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 7 + NARR},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NBIND - 2 + NARR},
       {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1},
    };
    VkDescriptorPoolCreateInfo dpci = {
@@ -362,14 +402,14 @@ main(int argc, char **argv)
    };
    VkDescriptorSet ds;
    CHECK(vkAllocateDescriptorSets(dev, &dsai, &ds));
-   VkWriteDescriptorSet wr[9];
-   for (int i = 0; i < 9; i++)
+   VkWriteDescriptorSet wr[NBIND];
+   for (int i = 0; i < NBIND; i++)
       wr[i] = (VkWriteDescriptorSet){
          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = i,
          .descriptorCount = lb[i].descriptorCount, .descriptorType = lb[i].descriptorType,
          .pTexelBufferView = i == 8 ? av : &tb[i].v,
       };
-   vkUpdateDescriptorSets(dev, 9, wr, 0, NULL);
+   vkUpdateDescriptorSets(dev, NBIND, wr, 0, NULL);
 
    /* Target */
    const VkFormat tfmt = VK_FORMAT_R32G32B32A32_UINT;

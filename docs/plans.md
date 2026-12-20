@@ -93,7 +93,8 @@
   это окупается;
 - ~~выборка из texel buffer одной инструкцией `LD_ATTR_IMM`, как у libmali, вместо
   `DTSEL_IMM` + `LEA_ATTR_IMM` + `LD_CVT`~~ — сделано 20.12.2026 ([changes.md](changes.md)):
-  Castlevania −5,5 % времени GPU на кадр, Luigi's Mansion 2 +4,7 % к/с;
+  Luigi's Mansion 2 +4,7 % к/с, Castlevania без изменений (первая запись «−5,5 % времени GPU»
+  была ошибкой замера, см. там же);
 - умножение на степень двойки как `LDEXP` в слоте ADD, когда слот FMA занят: опыт 11.11.2026
   дал −2,7 % кортежей во фрагментных шейдерах ARMSX2 (главный шейдер God of War 24 → 22, у
   libmali 20);

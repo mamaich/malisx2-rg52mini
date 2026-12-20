@@ -145,15 +145,17 @@ done
 wait
 [ -n "$ws" ] && sed -n "$((ws + 1)),${we:-\$}p" /tmp/cv.log | grep -a 'malisx2 cpu' > /tmp/cpuwin-$label.txt
 sudo sh -c "echo 0 > $T/tracing_on; echo 0 > $T/events/uprobes/cv_run/enable"
-[ "$HWC" = 1 ] && [ -n "$fwe" ] && echo "F $((fwe - fws))" | sudo tee -a /tmp/hwc-$label.txt > /dev/null
 [ -n "$gpu_capped" ] && echo 900000000 | sudo tee $GPU/max_freq > /dev/null
 [ -n "$GPUTRACE" ] && { sudo sh -c "echo 0 > $T/events/mali/mali_job_slots_event/enable; echo 0 > $T/events/drm/drm_vblank_event_delivered/enable"; sudo cat $T/trace > /tmp/cvtrace-$label.txt; }
-res=$(sudo grep -a -E 'cv_run|mb-launch' $T/trace | awk -v gaps="$GAPS" -v wa="$wa" -v wb="$wb" -v fws="$fws" -v fwe="$fwe" '
+rm -f /tmp/fwin-$label.txt
+res=$(sudo grep -a -E 'cv_run|mb-launch' $T/trace | awk -v gaps="$GAPS" -v wa="$wa" -v wb="$wb" -v fws="$fws" -v fwe="$fwe" -v fwin="/tmp/fwin-$label.txt" '
   /mb-launch/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+:$/) tl = substr($i, 1, length($i) - 1) + 0; next }
   { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+:$/) { t[++n] = substr($i, 1, length($i) - 1) + 0; break } }
   END { s1 = (n >= 360) ? 300 / (t[360] - t[60]) : 0; s2 = (n >= 660) ? 300 / (t[660] - t[360]) : 0
         if (wa != "" && fws > 0 && fwe > fws && fwe <= n)
-          printf "frames %d | fps %d-%ds %.2f (frames %d-%d)", n, wa, wb, (fwe - fws) / (t[fwe] - t[fws]), fws, fwe
+        { printf "frames %d | fps %d-%ds %.2f (frames %d-%d)", n, wa, wb, (fwe - fws) / (t[fwe] - t[fws]), fws, fwe
+          c = 0; for (i = fws + 1; i <= n && t[i] < t[fws] + wb - wa; i++) c++
+          print c > fwin }
         else if (wa != "") { c = 0; for (i = 1; i <= n; i++) if (t[i] >= t[1] + wa && t[i] < t[1] + wb) c++
           printf "frames %d | fps %d-%ds %.2f", n, wa, wb, c / (wb - wa) }
         else printf "frames %d | fps 60-360 %.2f | 360-660 %.2f", n, s1, s2
@@ -162,6 +164,10 @@ res=$(sudo grep -a -E 'cv_run|mb-launch' $T/trace | awk -v gaps="$GAPS" -v wa="$
           printf " | 660-end %.2f | max gap %.0f ms | gaps over 50 ms %d", s3, mx * 1000, c }
         if (n >= 60 && tl) printf " | frame 1 at %.1f s, 60 at %.1f s", t[1] - tl, t[60] - tl }')
 sudo sh -c "echo > $T/trace; echo > $T/uprobe_events"
+# F for hwc-ana.py and hwsum.py: the frames of the counters' own wb - wa seconds from the start poll.
+# Not fwe - fws: the end poll comes up to a second late, which at 19 fps was 282 or 304 frames for
+# the same 290 (Luigi's Mansion 2, 20.12.2026) and moved every per-frame figure by 7 %.
+[ "$HWC" = 1 ] && [ -n "$fwe" ] && echo "F $(cat /tmp/fwin-$label.txt 2>/dev/null || echo $((fwe - fws)))" | sudo tee -a /tmp/hwc-$label.txt > /dev/null
 mhz=$(echo $fs | awk '{for(i=1;i<=NF;i++) s+=$i; if (NF) printf "%.0f", s/NF}')
 gl=$(echo $gs | awk '{for(i=1;i<=NF;i++) s+=$i; if (NF) printf "%.0f", s/NF}')
 cp /tmp/cv.log /tmp/cv-$label.log
