@@ -15,7 +15,7 @@
   с sysroot arm64 — для программ, которые собираются под консоль
   ([../docs/building.md](../docs/building.md)).
 - **Консоль** с dArkOS: ssh, `sudo` без пароля, tracefs; `ffmpeg` (снимки экрана через
-  kmsgrab), `python3-evdev` (`press.py`), `glslangValidator` (шейдеры `fitest`).
+  kmsgrab), `python3-evdev` (`press.py`), `glslangValidator` (шейдеры `fitest` и `tbtest`).
 - **Адрес консоли** — в окружении: `RG52_HOST` (обязательно), `RG52_USER` (по умолчанию `ark`),
   `RG52_PASS` (пароль для `sshpass`; без него ssh берёт ваши ключи).
 
@@ -28,7 +28,7 @@
 |---|---|
 | `dev.sh` | команда на консоли по ssh; им пользуются остальные скрипты |
 | `nirc/` | компилятор Bifrost из Mesa на дампах шейдеров, на ПК: правка компилятора проверяется за секунды, без консоли |
-| `tests/` | `fitest` (инстансные отрисовки с `firstInstance`, прямые и indirect), `bctest` (текстуры BC), `rbtest` (загрузка текстур 565 и 8888: порядок каналов), `segvtrace` (место падения без gdb) |
+| `tests/` | `fitest` (инстансные отрисовки с `firstInstance`, прямые и indirect), `bctest` (текстуры BC), `rbtest` (загрузка текстур 565 и 8888: порядок каналов), `tbtest` (выборка из texel buffer во фрагментном шейдере), `segvtrace` (место падения без gdb) |
 | `bench/` | замеры частоты кадров и времени GPU: ARMSX2, Dolphin, Azahar; снимки экрана |
 | `hwcnt/` | аппаратные счётчики GPU (kinstr_prfcnt) |
 | `capture/` | разбор захвата заданий `MALISX2_MEASURE=csf` |
@@ -83,10 +83,13 @@ EmulationStation:
     DARKOS_VULKAN=/путь/к/libvulkan_malisx2.so ./fitest <каталог с fi.vert.spv и fi.frag.spv> indirect
     DARKOS_VULKAN=/путь/к/libvulkan_malisx2.so ./bctest
     DARKOS_VULKAN=/путь/к/libvulkan_malisx2.so ./rbtest
+    DARKOS_VULKAN=/путь/к/libvulkan_malisx2.so ./tbtest <каталог с tb.vert.spv и tb.frag.spv>
     LD_PRELOAD=/home/ark/segvtrace.so <программа>     # при падении: адрес, PC и LR как библиотека + смещение
 
 Код возврата 0 — всё совпало. `fitest`, `bctest` и `rbtest` стоит прогонять после любой правки
-отрисовки или копирования на v7 и после слияния с апстримом.
+отрисовки или копирования на v7 и после слияния с апстримом, `tbtest` — после правок выборки из
+texel buffer и image в компиляторе Bifrost (с `BIFROST_MESA_DEBUG=nobufattr` — старым путём, для
+сравнения).
 
 ## Замеры
 
