@@ -65,6 +65,9 @@
 #include "vk_command_buffer.h"
 #include "vk_log.h"
 #include "vk_shader_module.h"
+
+#include "nir_serialize.h"
+#include "util/blob.h"
 #include "vk_util.h"
 
 #include "panfrost/compiler/pan_nir.h"
@@ -416,6 +419,80 @@ stage_spirv(const VkPipelineShaderStageCreateInfo *info, const uint32_t **words,
    return true;
 }
 
+/* mali_device::nir_cache. All the entries together stay under this. */
+#define NIR_CACHE_MAX_SIZE (4u << 20)
+
+static nir_shader *
+nir_cache_get(struct mali_device *dev, const blake3_hash key,
+              const nir_shader_compiler_options *options)
+{
+   nir_shader *nir = NULL;
+   simple_mtx_lock(&dev->nir_cache.lock);
+   for (uint32_t i = 0; i < ARRAY_SIZE(dev->nir_cache.e); i++) {
+      struct mali_nir_cache_entry *e = &dev->nir_cache.e[i];
+      if (!e->data || memcmp(e->key, key, sizeof(e->key)))
+         continue;
+      struct blob_reader blob;
+      blob_reader_init(&blob, e->data, e->size);
+      nir = nir_deserialize(NULL, options, &blob);
+      if (blob.overrun) {
+         ralloc_free(nir);
+         nir = NULL;
+      }
+      e->used = ++dev->nir_cache.tick;
+      break;
+   }
+   simple_mtx_unlock(&dev->nir_cache.lock);
+   return nir;
+}
+
+static void
+nir_cache_put(struct mali_device *dev, const blake3_hash key, const nir_shader *nir)
+{
+   struct blob blob;
+   void *data;
+   size_t size;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, false);
+   if (blob.out_of_memory || blob.size > NIR_CACHE_MAX_SIZE / 4) {
+      blob_finish(&blob);
+      return;
+   }
+   blob_finish_get_buffer(&blob, &data, &size);
+   if (!data)
+      return;
+
+   simple_mtx_lock(&dev->nir_cache.lock);
+   for (;;) {
+      struct mali_nir_cache_entry *spare = NULL, *oldest = NULL;
+      for (uint32_t i = 0; i < ARRAY_SIZE(dev->nir_cache.e); i++) {
+         struct mali_nir_cache_entry *e = &dev->nir_cache.e[i];
+         if (!e->data) {
+            spare = e;
+         } else if (!memcmp(e->key, key, sizeof(e->key))) {
+            /* Another thread was faster. */
+            free(data);
+            simple_mtx_unlock(&dev->nir_cache.lock);
+            return;
+         } else if (!oldest || e->used < oldest->used) {
+            oldest = e;
+         }
+      }
+      if (spare && dev->nir_cache.size + size <= NIR_CACHE_MAX_SIZE) {
+         memcpy(spare->key, key, sizeof(spare->key));
+         spare->data = data;
+         spare->size = size;
+         spare->used = ++dev->nir_cache.tick;
+         dev->nir_cache.size += size;
+         break;
+      }
+      dev->nir_cache.size -= oldest->size;
+      free(oldest->data);
+      oldest->data = NULL;
+   }
+   simple_mtx_unlock(&dev->nir_cache.lock);
+}
+
 /* SPIR-V -> NIR -> generic lowering. */
 static VkResult
 stage_to_nir(struct mali_device *dev, VkPipelineCreateFlags2KHR flags, struct stage *st)
@@ -432,6 +509,23 @@ stage_to_nir(struct mali_device *dev, VkPipelineCreateFlags2KHR flags, struct st
                        mesa_shader_stage_name(vk_to_mesa_shader_stage(st->info->stage)));
 
    const mesa_shader_stage stage = vk_to_mesa_shader_stage(st->info->stage);
+
+   /* Nonzero bases require VK_PIPELINE_CREATE_DISPATCH_BASE_BIT. Folding
+    * the base to zero lets ordinary pipelines use the hardware IDs directly. */
+   const bool has_base_workgroup_id = stage != MESA_SHADER_COMPUTE ||
+                                     (flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR);
+
+   /* The stage hash covers the code, the entry point, the specialization and
+    * the robustness state, but not the dispatch base. */
+   blake3_hash key;
+   memcpy(key, st->stage_hash, sizeof(key));
+   key[0] ^= has_base_workgroup_id;
+   if (!dev->nir_cache.off) {
+      st->nir = nir_cache_get(dev, key, MALI_PER_ARCH(shader_nir_options)(dev, stage));
+      if (st->nir)
+         return VK_SUCCESS;
+   }
+
    const struct spirv_to_nir_options spirv_options = MALI_PER_ARCH(shader_spirv_options)(&st->rs);
    VkResult result =
       vk_pipeline_shader_stage_to_nir(&dev->vk, flags, st->info, &spirv_options,
@@ -442,11 +536,9 @@ stage_to_nir(struct mali_device *dev, VkPipelineCreateFlags2KHR flags, struct st
                        "the %s stage's SPIR-V was rejected by the SPIR-V front end",
                        mesa_shader_stage_name(stage));
 
-   /* Nonzero bases require VK_PIPELINE_CREATE_DISPATCH_BASE_BIT. Folding
-    * the base to zero lets ordinary pipelines use the hardware IDs directly. */
-   const bool has_base_workgroup_id = stage != MESA_SHADER_COMPUTE ||
-                                     (flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR);
    MALI_PER_ARCH(shader_preprocess)(dev, st->nir, has_base_workgroup_id);
+   if (!dev->nir_cache.off)
+      nir_cache_put(dev, key, st->nir);
    return VK_SUCCESS;
 }
 

@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <stdint.h>
 
+#include "util/mesa-blake3.h"
 #include "util/list.h"
 #include "c11/threads.h"
 #include "util/simple_mtx.h"
@@ -570,6 +571,26 @@ struct mali_device {
       uint32_t shaders_compiled;
       uint32_t shader_cache_hits;
    } pipeline_stats;
+
+   /*
+    * The preprocessed NIR of the stages compiled last (mali_pipeline.c,
+    * stage_to_nir). A shader is compiled once per combination of varying
+    * layout, blend state and so on, but everything up to and including
+    * shader_preprocess depends on the stage alone. fs_link_info also needs the
+    * fragment stage's before its compile. In memory only, the oldest use
+    * leaves first; MALISX2_NIR_CACHE=0 turns it off. */
+   struct {
+      simple_mtx_t lock;
+      struct mali_nir_cache_entry {
+         blake3_hash key;
+         void *data; /* nir_serialize; NULL: free */
+         size_t size;
+         uint64_t used;
+      } e[256];
+      size_t size;
+      uint64_t tick;
+      bool off;
+   } nir_cache;
 
    /* VkEvent words (mali_event.h), host-visible; set up by
     * mali_event_pool_init. */

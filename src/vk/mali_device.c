@@ -224,6 +224,8 @@ device_fe_state_init(struct mali_device *dev)
       list_inithead(&dev->tls_free[k]);
    list_inithead(&dev->tls_retired);
    simple_mtx_init(&dev->meta_lock, mtx_plain);
+   simple_mtx_init(&dev->nir_cache.lock, mtx_plain);
+   dev->nir_cache.off = !debug_get_bool_option("MALISX2_NIR_CACHE", true);
    mtx_init(&dev->meta_mtx, mtx_plain);
    cnd_init(&dev->meta_cond);
 
@@ -264,6 +266,9 @@ device_fe_state_finish(struct mali_device *dev)
    cnd_destroy(&dev->meta_cond);
    mtx_destroy(&dev->meta_mtx);
    simple_mtx_destroy(&dev->meta_lock);
+   for (uint32_t i = 0; i < ARRAY_SIZE(dev->nir_cache.e); i++)
+      free(dev->nir_cache.e[i].data);
+   simple_mtx_destroy(&dev->nir_cache.lock);
    simple_mtx_destroy(&dev->slab_lock);
 }
 
