@@ -51,12 +51,12 @@ add_languages('rust', required : true, native : true)
 rustc = meson.get_compiler('rust')
 rust = import('rust')
 
-# Mesa: branch rg52mini-20261220 of github.com/mamaich/armsx2-turnip-rg52mini
+# Mesa: branch rg52mini-20261223 of github.com/mamaich/armsx2-turnip-rg52mini
 # (branch malisx2 of github.com/bmdhacks/armsx2-turnip, i.e. upstream Mesa
 # plus the kraid changes, at 2b7d7b5, the pin of upstream 0.7.1, plus our
 # compiler fixes) at this commit, checked out (or symlinked) at mesa/. Only
 # the sources are used; Mesa's own build is not run.
-mesa_commit = '96d7aa42d354a8e117a85bf5c2f83da1673d6343'
+mesa_commit = 'e6439c1ce146e869685f38ef654eb5e1e0f68cc5'
 if not fs.is_dir('mesa' / 'src' / 'panfrost')
   error('''Mesa is missing. Fetch it with:
   git init mesa && git -C mesa fetch --depth 1 https://github.com/mamaich/armsx2-turnip-rg52mini.git @0@ && git -C mesa checkout FETCH_HEAD'''.format(mesa_commit))
