@@ -1408,11 +1408,12 @@ index_range(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, bool r
       }                                                                        \
    } while (0)
    switch (size) {
-   case 1: SCAN(uint8_t, 0xff); break;
 #if defined(__aarch64__)
+   case 1: mali_index_scan(base, count, 1, restart, &min, &max); break;
    case 2: mali_index_scan(base, count, 2, restart, &min, &max); break;
    default: mali_index_scan(base, count, 4, restart, &min, &max); break;
 #else
+   case 1: SCAN(uint8_t, 0xff); break;
    case 2: SCAN(uint16_t, 0xffff); break;
    default: SCAN(uint32_t, 0xffffffffu); break;
 #endif

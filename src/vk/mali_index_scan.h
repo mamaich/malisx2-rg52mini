@@ -36,7 +36,11 @@ static ALWAYS_INLINE void
 mali_index_scan_add(struct mali_index_scan *s, uint8x16_t v, uint32_t size, bool restart)
 {
    /* A restart index counts as 0 for the max. */
-   if (size == 2) {
+   if (size == 1) {
+      const uint8x16_t y = restart ? vbicq_u8(v, vceqq_u8(v, vdupq_n_u8(UINT8_MAX))) : v;
+      s->min = vminq_u8(s->min, v);
+      s->max = vmaxq_u8(s->max, y);
+   } else if (size == 2) {
       const uint16x8_t x = vreinterpretq_u16_u8(v);
       const uint16x8_t y =
          restart ? vbicq_u16(x, vceqq_u16(x, vdupq_n_u16(UINT16_MAX))) : x;
@@ -71,7 +75,7 @@ mali_index_scan_load(const uint8_t *p)
 }
 
 /*
- * Min and max of the n indices of size (2 or 4) bytes at p, restart
+ * Min and max of the n indices of size (1, 2 or 4) bytes at p, restart
  * indices (all ones) left out of the max when restart is on. The min needs
  * no exclusion, a restart index being the largest value, so a list of
  * nothing but restart indices, or of nothing, comes out with min > max.
@@ -115,13 +119,18 @@ mali_index_scan(const uint8_t *p, uint32_t n, uint32_t size, bool restart, uint3
       } else {
          for (; p < end; p += size)
             mali_index_scan_add(&s,
-                                size == 2 ? vreinterpretq_u8_u16(vld1q_dup_u16((const uint16_t *)p))
-                                          : vreinterpretq_u8_u32(vld1q_dup_u32((const uint32_t *)p)),
+                                size == 1   ? vld1q_dup_u8(p)
+                                : size == 2 ? vreinterpretq_u8_u16(vld1q_dup_u16((const uint16_t *)p))
+                                            : vreinterpretq_u8_u32(vld1q_dup_u32((const uint32_t *)p)),
                                 size, restart);
       }
    }
 
-   if (size == 2) {
+   if (size == 1) {
+      *min_out = vminvq_u8(s.min);
+      *max_out = vmaxvq_u8(s.max);
+      /* Nothing but restart indices: min > max, as for the wider ones. */
+   } else if (size == 2) {
       *min_out = vminvq_u16(vreinterpretq_u16_u8(s.min));
       *max_out = vmaxvq_u16(vreinterpretq_u16_u8(s.max));
    } else {
